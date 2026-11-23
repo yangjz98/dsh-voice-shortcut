@@ -149,11 +149,24 @@ const moduleLoader = {
 }
 fakeWindow.__ModuleLoader__ = moduleLoader
 
+/** 最小假 localStorage：插件把自定义快捷键存在这里。 */
+const storage = new Map()
+const fakeLocalStorage = {
+  getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+  setItem: (key, value) => {
+    storage.set(key, String(value))
+  },
+  removeItem: (key) => {
+    storage.delete(key)
+  },
+}
+
 const sandbox = {
   window: fakeWindow,
   document: fakeDocument,
   console,
   MouseEvent: FakeMouseEvent,
+  localStorage: fakeLocalStorage,
 }
 sandbox.globalThis = sandbox
 runInContext(readFileSync(file, 'utf8'), createContext(sandbox))
@@ -162,9 +175,11 @@ if (captured.definition === undefined) throw new Error('client.js did not call _
 const packageName = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name
 check('loader id matches package name', captured.definition.id === packageName, `${captured.definition.id} vs ${packageName}`)
 
-// 最小假 React：插件只用 React.createElement 渲染状态栏小标
+// 最小假 React：静态渲染够用（不模拟重渲染，交互由 __VOICE_SHORTCUT__ 控制对象测）
 const fakeReact = {
   createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+  useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+  useEffect: () => {},
 }
 const plugin = captured.definition.factory((name) => {
   if (name === 'react') return fakeReact
@@ -185,6 +200,10 @@ const ctx = {
     cleanups.push(dispose)
     return dispose
   },
+  // 插件用 ctx.inject(['settingsScope'], scoped => ...) 拿设置里的作用域
+  inject: (deps, callback) => {
+    if (deps.includes('settingsScope')) callback({ slots: ctx.slots })
+  },
   // 与真实运行一致：locale 通过 ctx.get('locale') 取，不作为注入服务。
   get: (name) => {
     if (name !== 'locale') return undefined
@@ -204,11 +223,23 @@ const ctx = {
 const dispose = plugin.apply(ctx)
 if (typeof dispose === 'function') cleanups.push(dispose)
 
+const byName = (name) => registrations.find((item) => item.options.name === name)
+
 check('inject' + ' (runtime)', true)
-check('registers a status-bar badge', registrations.length === 1 && registrations[0].options.name === 'shell.bottom', String(registrations.length))
-const badge = registrations[0].component({})
-const badgeText = typeof badge === 'string' ? badge : badge.children?.flat?.(Infinity).join('') ?? ''
-check('badge shows Alt+V', badgeText.includes('Alt+V'), badgeText)
+check('no status-bar badge (user vetoed it)', byName('shell.bottom') === undefined, registrations.map((item) => item.options.name).join(','))
+
+// 插件设置卡片：插件配置页 + 插件列表卡片，两个入口指向同一张卡
+const settingsCard = byName('plugins.bundle.config')
+check('registers the plugin settings card', settingsCard !== undefined && settingsCard.options.key === 'dsh-voice-shortcut', String(settingsCard?.options.key))
+const pluginItem = byName('settings.plugin.item')
+check('registers the plugin list card', pluginItem !== undefined && pluginItem.options.key === 'dsh-voice-shortcut', String(pluginItem?.options.key))
+// createElement 不渲染函数组件，这里手动调一次，静态渲染足够断言结构
+const list = byName('plugins.bundle.config').component({})
+const rendered = typeof list.type === 'function' ? list.type(list.props) : list
+const keyChip = rendered.children?.[0]?.children?.[1]?.children?.[0]
+check('settings card renders a shortcut value', keyChip === 'Alt+V', JSON.stringify(keyChip))
+check('settings card offers a change button', typeof rendered.children?.[2]?.children?.[0]?.props?.onClick === 'function')
+check('settings card hidden in summary view', settingsCard.component({ view: 'summary' }) === null)
 
 const keydowns = listeners.window.filter((item) => item.type === 'keydown')
 check('capture-phase keydown listener', keydowns.length === 1 && keydowns[0].capture === true, `count=${keydowns.length}`)
@@ -340,7 +371,34 @@ nodes = [makeRow('recording', [onlyCancel])]
 const noStop = press('KeyV')
 check('no stop button: never falls back to cancel', onlyCancel.events.length === 0 && noStop.prevented === false)
 
-// 10) 卸载
+// 10) 自定义快捷键：设置页存下的组合键立即生效
+const control = sandbox.__VOICE_SHORTCUT__
+check('exposes a control object', control !== undefined && typeof control.setBinding === 'function')
+check('default binding is Alt+V', control.label() === 'Alt+V', control.label())
+check('binding without Ctrl/Alt/Meta rejected', control.setBinding({ code: 'KeyB', shift: true }) === false)
+check('binding unchanged after a rejected value', control.label() === 'Alt+V', control.label())
+
+check('custom binding accepted', control.setBinding({ code: 'KeyB', ctrl: true, shift: true }) === true)
+check('custom binding label', control.label() === 'Ctrl+Shift+B', control.label())
+check(
+  'custom binding persisted to localStorage',
+  storage.get('dsh-voice-shortcut:binding') === JSON.stringify({ code: 'KeyB', alt: false, ctrl: true, meta: false, shift: true }),
+  storage.get('dsh-voice-shortcut:binding'),
+)
+
+const rebound = mountCollapsed()
+const newKey = press('KeyB', { altKey: false, ctrlKey: true, shiftKey: true })
+check('custom binding drives the mic', rebound.events.join(',') === SEQUENCE && newKey.prevented === true)
+const oldKey = press('KeyV')
+check('the old default no longer fires', oldKey.prevented === false && rebound.events.length === 5)
+
+control.resetBinding()
+check('reset restores Alt+V', control.label() === 'Alt+V' && storage.has('dsh-voice-shortcut:binding') === false, JSON.stringify([...storage.keys()]))
+const afterReset = mountCollapsed()
+press('KeyV')
+check('Alt+V works again after reset', afterReset.events.join(',') === SEQUENCE)
+
+// 11) 卸载
 const before = listeners.window.filter((item) => item.type === 'keydown').length
 const unmounted = cleanups.filter((item) => typeof item === 'function').pop()
 if (typeof unmounted === 'function') unmounted()
