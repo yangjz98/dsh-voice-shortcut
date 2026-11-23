@@ -1,0 +1,347 @@
+/**
+ * Offline harness for client.js.
+ *
+ *   node tests/client-harness.mjs client.js
+ *
+ * 插件只做一件事：把 Alt+V 变成"点应用自带的语音按钮"。所以这里用一个假 DOM
+ * 还原 voice-input 插件真实的两种形态：
+ *
+ *   收起态： span.triggerAnchor > button[aria-label="开始录音"]
+ *   展开态： div[data-voice-activity="<phase>"]
+ *              > button[aria-label="取消"]        ← cancel()：abort，不发识别
+ *              > button[aria-label="停止并识别"]  ← finish()：停止并发识别
+ *
+ * 关键回归：录音中必须点"停止并识别"，绝不能点"取消"。
+ */
+import { readFileSync } from 'node:fs'
+import { createContext, runInContext } from 'node:vm'
+
+const file = process.argv[2] ?? 'client.js'
+const failures = []
+const checks = []
+const check = (name, ok, detail) => {
+  checks.push({ name, ok })
+  if (!ok) failures.push(name)
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail === undefined ? '' : ` — ${detail}`}`)
+}
+
+// ---------------------------------------------------------------------------
+// fake DOM
+// ---------------------------------------------------------------------------
+
+let nodes = []
+
+class FakeMouseEvent {
+  constructor(type, init = {}) {
+    this.type = type
+    this.bubbles = init.bubbles ?? false
+    this.cancelable = init.cancelable ?? false
+    this.button = init.button ?? 0
+  }
+}
+
+function makeButton(label, { disabled = false } = {}) {
+  const events = []
+  return {
+    tagName: 'BUTTON',
+    events,
+    getAttribute(name) {
+      return name === 'aria-label' ? label : null
+    },
+    get disabled() {
+      return disabled
+    },
+    querySelector(selector) {
+      return selector === 'button' ? this : null
+    },
+    querySelectorAll(selector) {
+      return selector === 'button' ? [this] : []
+    },
+    dispatchEvent(event) {
+      events.push(event.type)
+      return true
+    },
+  }
+}
+
+function makeAnchor(button) {
+  return {
+    tagName: 'SPAN',
+    classes: ['fD5ZVa_triggerAnchor'],
+    className: 'fD5ZVa_triggerAnchor',
+    querySelector(selector) {
+      return selector === 'button' ? button : null
+    },
+    querySelectorAll(selector) {
+      return selector === 'button' ? [button] : []
+    },
+  }
+}
+
+/** 展开态：一行里同时有"取消"(×) 和（录音时）"停止并识别"(■)。 */
+function makeRow(phase, buttons) {
+  return {
+    tagName: 'DIV',
+    phase,
+    buttons,
+    getAttribute(name) {
+      return name === 'data-voice-activity' ? phase : null
+    },
+    querySelectorAll(selector) {
+      return selector === 'button' ? buttons : []
+    },
+  }
+}
+
+function mountCollapsed(label = '开始录音', options = {}) {
+  const button = makeButton(label, options)
+  nodes = [makeAnchor(button)]
+  return button
+}
+function mountExpanded(phase) {
+  const cancel = makeButton('取消')
+  const stop = makeButton('停止并识别')
+  nodes = [makeRow(phase, phase === 'recording' ? [cancel, stop] : [cancel])]
+  return { cancel, stop }
+}
+/** feedback 阶段（"未识别到语音"）：行里有 × 取消 + 一个"重新录音"麦克风。 */
+function mountFeedback() {
+  const cancel = makeButton('取消')
+  const retry = makeButton('重新录音')
+  nodes = [makeRow('feedback', [cancel, retry])]
+  return { cancel, retry }
+}
+function unmount() {
+  nodes = []
+}
+
+const fakeDocument = {
+  querySelector(selector) {
+    if (selector === '[data-voice-activity]') {
+      return nodes.find((node) => node.phase !== undefined) ?? null
+    }
+    return null
+  },
+  querySelectorAll(selector) {
+    if (selector === 'span[class*="triggerAnchor"]') {
+      return nodes.filter((node) => node.className !== undefined && node.className.includes('triggerAnchor'))
+    }
+    return []
+  },
+  addEventListener() {},
+  removeEventListener() {},
+}
+
+const listeners = { window: [] }
+const fakeWindow = {
+  addEventListener: (type, handler, capture) => listeners.window.push({ type, handler, capture }),
+  removeEventListener: (type, handler) => {
+    const index = listeners.window.findIndex((item) => item.type === type && item.handler === handler)
+    if (index >= 0) listeners.window.splice(index, 1)
+  },
+}
+
+const captured = {}
+const moduleLoader = {
+  load(definition) {
+    captured.definition = definition
+  },
+}
+fakeWindow.__ModuleLoader__ = moduleLoader
+
+const sandbox = {
+  window: fakeWindow,
+  document: fakeDocument,
+  console,
+  MouseEvent: FakeMouseEvent,
+}
+sandbox.globalThis = sandbox
+runInContext(readFileSync(file, 'utf8'), createContext(sandbox))
+if (captured.definition === undefined) throw new Error('client.js did not call __ModuleLoader__.load')
+
+check('loader id', captured.definition.id === '@local/voice-shortcut', captured.definition.id)
+
+// 最小假 React：插件只用 React.createElement 渲染状态栏小标
+const fakeReact = {
+  createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+}
+const plugin = captured.definition.factory((name) => {
+  if (name === 'react') return fakeReact
+  throw new Error(`unexpected require: ${name}`)
+})
+check('inject', Array.isArray(plugin.inject) && plugin.inject.join(',') === 'locale,slots', JSON.stringify(plugin.inject))
+
+// ---------------------------------------------------------------------------
+// install
+// ---------------------------------------------------------------------------
+
+const cleanups = []
+const registrations = []
+const localeText = {}
+const ctx = {
+  effect: (fn) => {
+    const dispose = fn()
+    cleanups.push(dispose)
+    return dispose
+  },
+  locale: {
+    register: (ns, text) => Object.assign(localeText, text.zh ?? {}),
+    bind: () => (key) => localeText[key] ?? key,
+  },
+  slots: {
+    inject: (name, install) => install(),
+    register: (options, component) => {
+      registrations.push({ options, component })
+      return () => {}
+    },
+  },
+}
+const dispose = plugin.apply(ctx)
+if (typeof dispose === 'function') cleanups.push(dispose)
+
+check('inject' + ' (runtime)', true)
+check('registers a status-bar badge', registrations.length === 1 && registrations[0].options.name === 'shell.bottom', String(registrations.length))
+const badge = registrations[0].component({})
+const badgeText = typeof badge === 'string' ? badge : badge.children?.flat?.(Infinity).join('') ?? ''
+check('badge shows Alt+V', badgeText.includes('Alt+V'), badgeText)
+
+const keydowns = listeners.window.filter((item) => item.type === 'keydown')
+check('capture-phase keydown listener', keydowns.length === 1 && keydowns[0].capture === true, `count=${keydowns.length}`)
+
+function press(code, init = {}) {
+  const event = {
+    code,
+    key: init.key ?? code,
+    altKey: init.altKey ?? true,
+    ctrlKey: init.ctrlKey ?? false,
+    metaKey: init.metaKey ?? false,
+    shiftKey: init.shiftKey ?? false,
+    repeat: init.repeat ?? false,
+    isComposing: init.isComposing ?? false,
+    prevented: false,
+    stopped: false,
+    preventDefault() {
+      this.prevented = true
+    },
+    stopPropagation() {
+      this.stopped = true
+    },
+  }
+  for (const listener of keydowns) listener.handler(event)
+  return event
+}
+
+const SEQUENCE = 'pointerdown,mousedown,pointerup,mouseup,click'
+
+// 1) 空闲 → 点麦克风开始录音
+const mic = mountCollapsed()
+const first = press('KeyV')
+check('Alt+V claimed', first.prevented === true && first.stopped === true)
+check('idle: clicks the microphone', mic.events.join(',') === SEQUENCE, mic.events.join(','))
+
+// 2) 录音中 → 点"停止并识别"，绝不点"取消"
+const row = mountExpanded('recording')
+press('KeyV')
+check('recording: clicks stop (not cancel)', row.stop.events.join(',') === SEQUENCE, row.stop.events.join(','))
+check('recording: cancel never clicked', row.cancel.events.length === 0, row.cancel.events.join(','))
+
+// 3) 识别中 → 吞掉按键，不点任何东西
+for (const phase of ['transcribing', 'requesting']) {
+  const busy = mountExpanded(phase)
+  const event = press('KeyV')
+  check(`${phase}: leaves the row alone`, busy.cancel.events.length === 0 && event.prevented === true)
+}
+
+// 3b) "未识别到语音"的 feedback 阶段 → 行里的麦克风是"重新录音"，点它再来一遍
+const feedback = mountFeedback()
+const again = press('KeyV')
+check('feedback: clicks retry (record again)', feedback.retry.events.join(',') === SEQUENCE, feedback.retry.events.join(','))
+check('feedback: cancel never clicked', feedback.cancel.events.length === 0, feedback.cancel.events.join(','))
+
+// 3c) feedback 阶段行里没有重新录音按钮时，不要退化成点取消
+const stuck = makeButton('取消')
+nodes = [makeRow('feedback', [stuck])]
+const stuckEvent = press('KeyV')
+check('feedback without retry: does not click cancel', stuck.events.length === 0 && stuckEvent.prevented === false)
+
+// 3c2) 文案变了（label 不认识）也要能接着录：兜底取"非取消"的那个麦克风
+const unknownCancel = makeButton('取消')
+const unknownRetry = makeButton('再来一次')
+nodes = [makeRow('feedback', [unknownCancel, unknownRetry])]
+const unknownEvent = press('KeyV')
+check('feedback with unknown labels: falls back to the non-cancel button', unknownRetry.events.join(',') === SEQUENCE, unknownRetry.events.join(','))
+check('feedback with unknown labels: cancel never clicked', unknownCancel.events.length === 0)
+check('feedback with unknown labels: claimed', unknownEvent.prevented === true)
+
+// 3d) Esc：语音行开着就点 × 关掉（未识别到语音时不必去够鼠标）
+const escRow = mountFeedback()
+const esc = press('Escape', { altKey: false, key: 'Escape' })
+check('Esc (feedback): clicks the close button', escRow.cancel.events.join(',') === SEQUENCE, escRow.cancel.events.join(','))
+check('Esc (feedback): claimed after pressing ×', esc.prevented === true && esc.stopped === true)
+check('Esc (feedback): does not record again', escRow.retry.events.length === 0)
+
+const escRecording = mountExpanded('recording')
+const escRec = press('Escape', { altKey: false, key: 'Escape' })
+check('Esc (recording): clicks cancel only', escRecording.cancel.events.length === 5 && escRecording.stop.events.length === 0)
+check('Esc (recording): claimed', escRec.prevented === true)
+
+unmount()
+const escIdle = press('Escape', { altKey: false, key: 'Escape' })
+check('Esc with no voice row: left to the app', escIdle.prevented === false && escIdle.stopped === false)
+
+mountCollapsed()
+const escAlt = press('Escape', { altKey: true, key: 'Escape' })
+check('Alt+Esc: left alone', escAlt.prevented === false)
+
+// 4) 模型未就绪 → 点麦克风（进入安装引导），快捷键不失效
+const setup = mountCollapsed('打开语音输入引导')
+press('KeyV')
+check('not ready: still presses the mic', setup.events.length === 5, setup.events.join(','))
+
+// 5) 拒绝的按键组合
+mountCollapsed()
+const cases = [
+  ['Alt+Shift+V', { code: 'KeyV', shiftKey: true }],
+  ['Ctrl+Alt+V', { code: 'KeyV', ctrlKey: true }],
+  ['Alt+V while composing', { code: 'KeyV', isComposing: true }],
+  ['Alt+V auto-repeat', { code: 'KeyV', repeat: true }],
+  ['Alt+C', { code: 'KeyC' }],
+]
+for (const [name, init] of cases) {
+  const before = nodes[0].querySelector('button').events.length
+  const event = press(init.code, init)
+  const after = nodes[0].querySelector('button').events.length
+  check(`ignores ${name}`, after === before && event.prevented === false)
+}
+
+// 6) 会话切换后 DOM 重挂，仍能找到按钮
+const remounted = mountCollapsed()
+press('KeyV')
+check('re-resolves the button after a remount', remounted.events.length === 5)
+
+// 7) 页面上没有语音按钮：静默放过，不消费按键
+unmount()
+const missing = press('KeyV')
+check('no button: does not consume the key', missing.prevented === false)
+
+// 8) disabled 的麦克风不点
+const disabled = mountCollapsed('开始录音', { disabled: true })
+const onDisabled = press('KeyV')
+check('disabled mic: not clicked', disabled.events.length === 0 && onDisabled.prevented === false)
+
+// 9) 录音行里没有"停止并识别"时（例如按钮被禁用），不要退化成点"取消"
+const onlyCancel = makeButton('取消')
+nodes = [makeRow('recording', [onlyCancel])]
+const noStop = press('KeyV')
+check('no stop button: never falls back to cancel', onlyCancel.events.length === 0 && noStop.prevented === false)
+
+// 10) 卸载
+const before = listeners.window.filter((item) => item.type === 'keydown').length
+const unmounted = cleanups.filter((item) => typeof item === 'function').pop()
+if (typeof unmounted === 'function') unmounted()
+check('teardown registered', before === 1, `keydown listeners before teardown=${before}`)
+check('keydown listener removed', listeners.window.filter((item) => item.type === 'keydown').length === 0)
+
+console.log(`\n${checks.length - failures.length}/${checks.length} checks passed`)
+if (failures.length > 0) console.error('failed:', failures.join(' | '))
+process.exit(failures.length > 0 ? 1 : 0)

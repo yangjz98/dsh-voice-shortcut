@@ -1,0 +1,45 @@
+{
+  "name": "dsh-voice-shortcut",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "DSH 语音输入快捷键：Alt+V 一键开始/停止录音，Esc 关闭语音行",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "voice",
+    "speech-to-text",
+    "shortcut"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yangjz98/dsh-voice-shortcut.git"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node tests/client-harness.mjs client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}
