@@ -22,7 +22,9 @@
  * 已加载、按键监听已挂上；看不见就是没加载（那按什么都不会有反应）。
  */
 window.__ModuleLoader__.load({
-  id: '@local/voice-shortcut',
+  // 必须与 package.json 的 name 完全一致：客户端模块按包名注册，
+  // 写成别的 id（例如旧的 @local/voice-shortcut）模块就永远不会被装载。
+  id: 'dsh-voice-shortcut',
   factory(require) {
     const React = require('react')
     const NS = 'voice-shortcut'
@@ -170,34 +172,46 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       globalThis.__VOICE_SHORTCUT__ = { loaded: true, phase: 'apply' }
 
-      ctx.effect(() => {
-        ctx.locale.register(NS, TEXT)
-      }, 'voice-shortcut: dictionaries')
-      const t = ctx.locale.bind(NS)
+      // 文案：locale 服务在部分版本里形状不同，拿不到就退回内置中文，绝不因为文案失败。
+      let t = (key) => TEXT.zh[key] ?? key
+      try {
+        const locale = ctx.get('locale')
+        if (locale && typeof locale.register === 'function' && typeof locale.bind === 'function') {
+          locale.register(NS, TEXT)
+          const bound = locale.bind(NS)
+          t = (key) => bound(key)
+        }
+      } catch (failure) {
+        if (debug === true) console.warn('[voice-shortcut] locale unavailable, using built-in text', String(failure))
+      }
 
       // 自检小标：看得见 = 插件已加载。顺带占住状态栏那个空槽位（原来"读 Zotero 论文"的位置）。
-      ctx.slots.inject('shell.bottom', () =>
-        ctx.slots.register(
-          { name: 'shell.bottom', locale: NS, inject: () => ({}) },
-          () =>
-            React.createElement(
-              'span',
-              {
-                title: t('badgeTitle'),
-                style: {
-                  alignItems: 'center',
-                  display: 'inline-flex',
-                  font: 'inherit',
-                  gap: 4,
-                  opacity: 0.75,
-                  padding: '0 4px',
-                  whiteSpace: 'nowrap',
+      try {
+        ctx.slots.inject('shell.bottom', () =>
+          ctx.slots.register(
+            { name: 'shell.bottom', locale: NS, inject: () => ({}) },
+            () =>
+              React.createElement(
+                'span',
+                {
+                  title: t('badgeTitle'),
+                  style: {
+                    alignItems: 'center',
+                    display: 'inline-flex',
+                    font: 'inherit',
+                    gap: 4,
+                    opacity: 0.75,
+                    padding: '0 4px',
+                    whiteSpace: 'nowrap',
+                  },
                 },
-              },
-              t('badge'),
-            ),
-        ),
-      )
+                t('badge'),
+              ),
+          ),
+        )
+      } catch (failure) {
+        if (debug === true) console.warn('[voice-shortcut] badge slot unavailable', String(failure))
+      }
 
       const press = (target) => {
         // 先记日志再点：日志本身出问题也不能把主流程带崩。
@@ -250,6 +264,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    return { inject: ['locale', 'slots'], apply }
+    // 只依赖 slots：locale 用 ctx.get('locale') 取，取不到就退回内置中文。
+    return { inject: ['slots'], apply }
   },
 })

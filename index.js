@@ -1,5 +1,5 @@
 /**
- * Host half of @local/voice-shortcut.
+ * Host half of dsh-voice-shortcut.
  *
  * Everything this plugin does happens in the renderer: it records audio in the
  * page and hands the WAV to the Host through the speech Remote that the voice

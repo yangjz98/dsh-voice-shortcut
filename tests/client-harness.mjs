@@ -159,7 +159,8 @@ sandbox.globalThis = sandbox
 runInContext(readFileSync(file, 'utf8'), createContext(sandbox))
 if (captured.definition === undefined) throw new Error('client.js did not call __ModuleLoader__.load')
 
-check('loader id', captured.definition.id === '@local/voice-shortcut', captured.definition.id)
+const packageName = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name
+check('loader id matches package name', captured.definition.id === packageName, `${captured.definition.id} vs ${packageName}`)
 
 // 最小假 React：插件只用 React.createElement 渲染状态栏小标
 const fakeReact = {
@@ -169,7 +170,7 @@ const plugin = captured.definition.factory((name) => {
   if (name === 'react') return fakeReact
   throw new Error(`unexpected require: ${name}`)
 })
-check('inject', Array.isArray(plugin.inject) && plugin.inject.join(',') === 'locale,slots', JSON.stringify(plugin.inject))
+check('inject', Array.isArray(plugin.inject) && plugin.inject.join(',') === 'slots', JSON.stringify(plugin.inject))
 
 // ---------------------------------------------------------------------------
 // install
@@ -184,9 +185,13 @@ const ctx = {
     cleanups.push(dispose)
     return dispose
   },
-  locale: {
-    register: (ns, text) => Object.assign(localeText, text.zh ?? {}),
-    bind: () => (key) => localeText[key] ?? key,
+  // 与真实运行一致：locale 通过 ctx.get('locale') 取，不作为注入服务。
+  get: (name) => {
+    if (name !== 'locale') return undefined
+    return {
+      register: (ns, text) => Object.assign(localeText, text.zh ?? {}),
+      bind: () => (key) => localeText[key] ?? key,
+    }
   },
   slots: {
     inject: (name, install) => install(),
