@@ -4,7 +4,7 @@
  * 不自己录音、不自己识别：麦克风和"停止/取消"按钮都是 voice-input 插件渲染的，
  * 本插件只负责把按键变成"点那个按钮"。
  *
- *   默认 Alt+V（可在 设置 → 插件 → 语音快捷键 里改成任意组合键）
+ *   默认 Alt+V（可在 侧栏 Plugins 面板 → dsh-voice-shortcut 详情页里改成任意组合键）
  *          空闲时：点麦克风按钮开始录音
  *          录音中：点"停止并识别"(■)，把文字插到光标处
  *          识别中：什么都不点（别把这次的识别结果扔掉）
@@ -20,7 +20,9 @@
  *   "停止并识别"(stop) 的圆钮。所以这里按 label 精确挑，绝不猜按钮顺序。
  *
  * 快捷键存在浏览器 localStorage（键 `dsh-voice-shortcut:binding`），只影响本机：
- * 改完立即生效，不用重启。设置入口在 设置 → 插件 → 语音快捷键。
+ * 改完立即生效，不用重启。设置入口是侧栏 Plugins 面板里的本插件详情页
+ * （`plugins.bundle.config` 槽位；0.2.2 的 设置 → 插件 只渲染 apps 自己的 tab，
+ * 没有 `settings.plugin.item` 这个槽）。
  */
 window.__ModuleLoader__.load({
   // 必须与 package.json 的 name 完全一致：客户端模块按包名注册，
@@ -29,7 +31,8 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const NS = 'voice-shortcut'
-    const debug = globalThis.__VOICE_SHORTCUT_DEBUG__ !== false
+    // 日志默认关：要看调试信息就设 window.__VOICE_SHORTCUT_DEBUG__ = true 再刷新。
+    const debug = globalThis.__VOICE_SHORTCUT_DEBUG__ === true
     if (debug === true) console.info('[voice-shortcut] client plugin loaded')
 
     // 与 voice-input 插件的 zh/en 文案一致：靠 label 认按钮，不靠 class 名。
@@ -42,27 +45,39 @@ window.__ModuleLoader__.load({
     const RECORDING = 'recording'
     const BUSY = new Set(['requesting', 'transcribing'])
 
+    // ⌘ 只在 Mac 上成立；Windows/Linux 上写 Meta 没人看得懂。
+    const IS_MAC = /Mac|iPhone|iPad|iPod/.test(globalThis.navigator?.platform ?? '')
+    const META_LABEL = IS_MAC ? '⌘' : 'Win'
+
     const TEXT = {
       zh: {
         title: '语音输入快捷键',
-        description: '在输入框里按一次开始录音，再按一次停止并识别。',
+        description: '按一次开始录音，再按一次停止并识别。',
         change: '修改快捷键',
-        press: '请按键…',
+        cancelRecording: '取消录制',
         reset: '恢复默认',
-        captureHint: '请按下新的组合键（至少包含 Ctrl、Alt 或 ⌘），Esc 取消。',
-        needModifier: '这个组合键不能用：至少要包含 Ctrl、Alt 或 ⌘，否则在输入框里打字会误触发。',
+        captureHint: `请按下新的组合键（至少包含 Ctrl、Alt 或 ${META_LABEL}），Esc 取消。`,
+        needModifier: `这个组合键不能用：至少要包含 Ctrl、Alt 或 ${META_LABEL}，否则在输入框里打字会误触发。`,
+        needKey: '这个键无法识别（可能是输入法或系统占用的键），请换一个。',
         modifierOnly: '只按修饰键不算，请再按一个字母、数字或功能键。',
+        altGraph: 'AltGr 组合键不能用作快捷键，它会和输入特殊字符冲突。',
+        reserved: '这个组合键是系统或编辑器的常用快捷键（复制、粘贴、撤销等），请换一个。',
+        saveFailed: '已在本机生效，但浏览器存储不可用，刷新后会恢复默认。',
         defaultLabel: '当前为默认按键',
       },
       en: {
         title: 'Voice input shortcut',
-        description: 'Press once while focused in the composer to record, press again to stop and transcribe.',
+        description: 'Press once to record, press again to stop and transcribe.',
         change: 'Change shortcut',
-        press: 'Press keys…',
+        cancelRecording: 'Cancel recording',
         reset: 'Reset to default',
         captureHint: 'Press the new combination (include Ctrl, Alt, or ⌘). Esc cancels.',
         needModifier: 'That combination cannot be used: include Ctrl, Alt, or ⌘, otherwise typing in the composer triggers it.',
+        needKey: 'That key cannot be identified; try another one.',
         modifierOnly: 'Modifier keys alone are not enough; press a letter, digit, or function key too.',
+        altGraph: 'AltGr combinations cannot be used: they conflict with typing special characters.',
+        reserved: 'That is a system or editor shortcut (copy, paste, undo…). Choose another one.',
+        saveFailed: 'Active now, but browser storage is unavailable — a refresh restores the default.',
         defaultLabel: 'Using the default shortcut',
       },
     }
@@ -82,21 +97,71 @@ window.__ModuleLoader__.load({
       'MetaLeft', 'MetaRight',
       'OSLeft', 'OSRight',
     ])
+    // 浏览器/输入法偶尔给出这些 code：存下来就是永远匹配不上的死绑定
+    const UNUSABLE_CODES = new Set(['Unidentified', 'Dead', 'Process', 'Compose'])
+    // 编辑器/系统常用快捷键：录成语音键会劫持复制粘贴
+    const RESERVED_CODES = new Set([
+      'KeyA', 'KeyC', 'KeyV', 'KeyX', 'KeyZ', 'KeyY',
+      'KeyS', 'KeyF', 'KeyP', 'KeyW', 'KeyT', 'KeyN',
+    ])
 
     /**
      * 校验并规范化一个绑定。要求至少一个非 Shift 的修饰键：
-     * 光按 Ctrl/Alt/⌘ 加上任意键不会和"在输入框里打字"撞车，纯字母会。
+     * 光按 Ctrl/Alt/Meta 加上任意键不会和"在输入框里打字"撞车，纯字母会。
+     * 另外挡掉浏览器给的不可用 code（输入法/系统占用）和单独一个修饰键。
      */
     function normalizeBinding(candidate) {
       if (candidate === undefined || candidate === null || typeof candidate !== 'object') return undefined
       const code = candidate.code
       if (typeof code !== 'string' || code.length === 0) return undefined
+      if (UNUSABLE_CODES.has(code) === true || MODIFIER_CODES.has(code) === true) return undefined
+      if (isReservedCombo(candidate) === true) return undefined
       const alt = candidate.alt === true
       const ctrl = candidate.ctrl === true
       const meta = candidate.meta === true
       const shift = candidate.shift === true
       if (alt !== true && ctrl !== true && meta !== true) return undefined
       return { code, alt, ctrl, meta, shift }
+    }
+
+    /** 这是编辑器/系统的常用快捷键吗（Ctrl/Cmd 系，且没按 Alt）。 */
+    function isReservedCombo(candidate) {
+      if (candidate.alt === true) return false
+      if (candidate.ctrl !== true && candidate.meta !== true) return false
+      return RESERVED_CODES.has(candidate.code)
+    }
+
+    /**
+     * 把一次 keydown 翻译成"录到的绑定"或"为什么不行"。
+     * 设置卡片和测试共用这一个纯函数，别在 effect 里另写一套判断。
+     *   { kind: 'ignore' }        输入法正在组字等：什么都不做
+     *   { kind: 'escape' }        Esc：退出录制并吞掉按键
+     *   { kind: 'release' }       Tab：退出录制但**放行**按键（否则焦点出不去）
+     *   { kind: 'error', key }    文案 key：modifierOnly | altGraph | reserved | needKey | needModifier
+     *   { kind: 'binding', binding }
+     */
+    function classifyCapture(event) {
+      if (event.isComposing === true) return { kind: 'ignore' }
+      if (event.code === 'Escape' || event.key === 'Escape') return { kind: 'escape' }
+      if (event.code === 'Tab') return { kind: 'release' }
+      // AltGr 在 Windows 上是 Ctrl+Alt：录进来会变成"打特殊字符就触发录音"
+      if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph') === true) {
+        return { kind: 'error', key: 'altGraph' }
+      }
+      if (MODIFIER_CODES.has(event.code)) return { kind: 'error', key: 'modifierOnly' }
+      const candidate = {
+        code: event.code,
+        alt: event.altKey === true,
+        ctrl: event.ctrlKey === true,
+        meta: event.metaKey === true,
+        shift: event.shiftKey === true,
+      }
+      if (isReservedCombo(candidate) === true) return { kind: 'error', key: 'reserved' }
+      const next = normalizeBinding(candidate)
+      if (next === undefined) {
+        return { kind: 'error', key: UNUSABLE_CODES.has(event.code) === true ? 'needKey' : 'needModifier' }
+      }
+      return { kind: 'binding', binding: next }
     }
 
     function keyLabel(code) {
@@ -139,7 +204,7 @@ window.__ModuleLoader__.load({
       if (binding.ctrl === true) parts.push('Ctrl')
       if (binding.alt === true) parts.push('Alt')
       if (binding.shift === true) parts.push('Shift')
-      if (binding.meta === true) parts.push('Meta')
+      if (binding.meta === true) parts.push(META_LABEL)
       parts.push(keyLabel(binding.code))
       return parts.join('+')
     }
@@ -159,16 +224,22 @@ window.__ModuleLoader__.load({
 
     let binding = readBinding()
 
+    /**
+     * 存下新绑定。返回：
+     *   'invalid'      组合键不合法，什么都没改
+     *   'ok'           已生效并写进 localStorage
+     *   'unpersisted'  本次会话生效，但浏览器存不下（隐私模式/配额满）
+     */
     function writeBinding(candidate) {
       const next = normalizeBinding(candidate)
-      if (next === undefined) return false
+      if (next === undefined) return 'invalid'
       binding = next
       try {
         globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(next))
       } catch {
-        /* 存不下也照样在本次会话生效 */
+        return 'unpersisted'
       }
-      return true
+      return 'ok'
     }
 
     function resetBinding() {
@@ -198,8 +269,9 @@ window.__ModuleLoader__.load({
       return true
     }
 
-    // 设置面板正在录键时，插件自己不能抢这次按键
-    let capturing = false
+    // 设置面板正在录键时，插件自己不能抢这次按键。
+    // 用"谁在录"而不是布尔量：两张卡（或卡片隐藏未卸载）不会互相把状态改回去。
+    let captureOwner = null
 
     function labelOf(node) {
       if (node === undefined || node === null || typeof node.getAttribute !== 'function') return ''
@@ -230,12 +302,16 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 兜底：行里的麦克风按钮用的不是我们认识的 label（比如另一种语言或改过文案），
+     * 兜底：行里的麦克风按钮用的不是我们认识的 label（别的语言、改过文案），
      * 那就取除"取消/丢弃"之外的可点按钮。只剩取消时返回 undefined —— 绝不点 ×。
-     * 也排除带 aria-haspopup 的按钮（那是弹菜单的，不是麦克风）。
+     * 取消/丢弃永远是行里第一个按钮，所以位置 0 也一起跳过；
+     * 带 aria-haspopup 的是弹菜单的，同样跳过。
      */
     function fallbackRetry(row) {
-      for (const button of enabledButtons(row)) {
+      const buttons = enabledButtons(row)
+      for (let index = 0; index < buttons.length; index += 1) {
+        const button = buttons[index]
+        if (index === 0) continue
         const label = labelOf(button)
         if (has(CANCEL_LABELS, label) || has(DISCARD_LABELS, label)) continue
         if (button.getAttribute('aria-haspopup') !== null) continue
@@ -244,14 +320,23 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
-    /** 收起态（没有展开行时）的那个麦克风按钮。 */
+    /**
+     * 收起态（没有展开行时）的那个麦克风按钮。
+     * 先认 label；label 不认识（别的语言）就按结构兜底：触发器里第一个可点的按钮。
+     */
     function collapsedButton() {
-      for (const anchor of document.querySelectorAll('span[class*="triggerAnchor"]')) {
+      const anchors = Array.from(document.querySelectorAll('span[class*="triggerAnchor"]'))
+      for (const anchor of anchors) {
         const button = anchor.querySelector('button')
         if (button === undefined || button === null || button.disabled === true) continue
         const label = labelOf(button)
         if (has(START_LABELS, label)) return { button, action: 'start' }
         if (has(SETUP_LABELS, label)) return { button, action: 'setup' }
+      }
+      for (const anchor of anchors) {
+        const button = anchor.querySelector('button')
+        if (button === undefined || button === null || button.disabled === true) continue
+        return { button, action: 'start:fallback' }
       }
       return undefined
     }
@@ -269,7 +354,11 @@ window.__ModuleLoader__.load({
       const { row, phase } = activity()
       if (phase === RECORDING) {
         const stop = buttonIn(row, STOP_LABELS)
-        return stop === undefined ? undefined : { button: stop, action: 'stop' }
+        if (stop !== undefined) return { button: stop, action: 'stop' }
+        // label 不认识：停止键是行里最后一个按钮（× 在最前），行里只有一个按钮时不猜
+        const buttons = enabledButtons(row)
+        if (buttons.length > 1) return { button: buttons[buttons.length - 1], action: 'stop:fallback' }
+        return undefined
       }
       // 识别已经开始：别动它，否则会把这次的识别结果扔掉
       if (phase !== undefined && BUSY.has(phase)) return { button: undefined, action: `wait:${phase}` }
@@ -292,8 +381,17 @@ window.__ModuleLoader__.load({
     function findDismissButton() {
       const { row, phase } = activity()
       if (row === undefined || phase === undefined) return undefined
-      const dismiss = buttonIn(row, CANCEL_LABELS) ?? buttonIn(row, DISCARD_LABELS)
-      return dismiss === undefined ? undefined : { button: dismiss, action: `dismiss:${phase}` }
+      const known = buttonIn(row, CANCEL_LABELS) ?? buttonIn(row, DISCARD_LABELS)
+      if (known !== undefined) return { button: known, action: `dismiss:${phase}` }
+      // label 不认识（别的语言）：× 永远是行里第一个按钮，但绝不能误把麦克风/停止键当关闭键
+      const buttons = enabledButtons(row)
+      if (buttons.length === 0) return undefined
+      const first = buttons[0]
+      const label = labelOf(first)
+      const isMicrophone = has(START_LABELS, label) || has(STOP_LABELS, label)
+        || has(RETRY_LABELS, label) || has(SETUP_LABELS, label)
+      if (isMicrophone === true) return undefined
+      return { button: first, action: `dismiss:fallback:${phase}` }
     }
 
     function debugTarget(target) {
@@ -323,11 +421,12 @@ window.__ModuleLoader__.load({
     }
 
     // 只用主题 token，不写死颜色：换主题/明暗切换时跟着走。
+    // 尺寸对齐 DSH 设置页的既有行（标题 14/22，正文 13/20，控件高 32）。
     const CARD_STYLE = {
       display: 'flex',
       flexDirection: 'column',
       gap: 8,
-      padding: '12px 0 4px',
+      padding: 0,
     }
     const HEAD_STYLE = {
       alignItems: 'center',
@@ -337,22 +436,23 @@ window.__ModuleLoader__.load({
     }
     const TITLE_STYLE = {
       color: 'var(--dsw-alias-label-primary)',
-      fontSize: 13,
+      fontSize: 14,
       fontWeight: 500,
+      lineHeight: '22px',
     }
     const KEY_STYLE = {
       background: 'var(--dsw-alias-bg-layer-2)',
       border: '1px solid var(--dsw-alias-border-l2)',
-      borderRadius: 6,
+      borderRadius: 'var(--dsw-radius-md, 8px)',
       color: 'var(--dsw-alias-label-primary)',
-      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+      fontFamily: 'var(--dsw-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)',
       fontSize: 12,
       padding: '2px 6px',
     }
     const DESC_STYLE = {
-      color: 'var(--dsw-alias-label-tertiary)',
-      fontSize: 12,
-      lineHeight: 1.5,
+      color: 'var(--dsw-alias-label-secondary)',
+      fontSize: 13,
+      lineHeight: '20px',
       margin: 0,
     }
     const ROW_STYLE = {
@@ -365,25 +465,40 @@ window.__ModuleLoader__.load({
       appearance: 'none',
       background: 'var(--dsw-alias-bg-layer-2)',
       border: '1px solid var(--dsw-alias-border-l2)',
-      borderRadius: 6,
+      borderRadius: 'var(--dsw-radius-md, 8px)',
       color: 'var(--dsw-alias-label-primary)',
       cursor: 'pointer',
       font: 'inherit',
-      fontSize: 12,
-      padding: '4px 10px',
+      fontSize: 13,
+      lineHeight: '20px',
+      minHeight: 32,
+      padding: '5px 12px',
+    }
+    const SECONDARY_BUTTON_STYLE = {
+      ...BUTTON_STYLE,
+      background: 'transparent',
+      border: '1px solid transparent',
+      color: 'var(--dsw-alias-label-secondary)',
     }
     const ERROR_STYLE = {
       color: 'var(--dsw-alias-state-error-primary)',
       fontSize: 12,
-      lineHeight: 1.5,
+      lineHeight: '18px',
       margin: 0,
     }
     const HINT_STYLE = {
       color: 'var(--dsw-alias-label-secondary)',
       fontSize: 12,
-      lineHeight: 1.5,
+      lineHeight: '18px',
       margin: 0,
     }
+    // 内联样式写不了 :hover / :focus-visible，这里补一条最小规则（类名带插件前缀）
+    const CARD_CSS = `
+.dsh-voice-shortcut-btn:hover { background: var(--dsw-alias-interactive-bg-hover) }
+.dsh-voice-shortcut-btn:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: 2px;
+}`
 
     function apply(ctx) {
       globalThis.__VOICE_SHORTCUT__ = {
@@ -392,20 +507,30 @@ window.__ModuleLoader__.load({
         binding: () => ({ ...binding }),
         label: () => bindingLabel(binding),
         setBinding: (candidate) => writeBinding(candidate),
+        classifyCapture: (event) => classifyCapture(event),
         resetBinding,
       }
 
-      // 文案：locale 服务在部分版本里形状不同，拿不到就退回内置中文，绝不因为文案失败。
-      let t = (key) => TEXT.zh[key] ?? key
-      try {
-        const locale = ctx.get('locale')
-        if (locale && typeof locale.register === 'function' && typeof locale.bind === 'function') {
-          locale.register(NS, TEXT)
-          const bound = locale.bind(NS)
-          t = (key) => bound(key)
+      // 文案：拿不到 locale 就用内置中文。注册放进 ctx.inject(['locale']) 的 effect 里：
+      // 1) LocaleRuntime 对同一个 (ns, locale) 重复注册会抛错，HMR 重载时必须先撤旧字典；
+      // 2) locale 服务可能晚于本插件 apply，用 inject 等它出现，而不是 ctx.get 只试一次。
+      let bound
+      const t = (key) => (bound === undefined ? TEXT.zh[key] ?? key : bound(key))
+      if (typeof ctx.inject === 'function') {
+        try {
+          ctx.inject(['locale'], (scoped) => {
+            const locale = scoped?.locale
+            if (locale === undefined || typeof locale.register !== 'function' || typeof locale.bind !== 'function') return undefined
+            const dispose = locale.register(NS, TEXT)
+            bound = locale.bind(NS)
+            return () => {
+              bound = undefined
+              if (typeof dispose === 'function') dispose()
+            }
+          })
+        } catch (failure) {
+          if (debug === true) console.warn('[voice-shortcut] locale unavailable, using built-in text', String(failure))
         }
-      } catch (failure) {
-        if (debug === true) console.warn('[voice-shortcut] locale unavailable, using built-in text', String(failure))
       }
 
       /** 设置卡片：显示当前按键，支持"按一下新组合键"和"恢复默认"。 */
@@ -413,51 +538,75 @@ window.__ModuleLoader__.load({
         const [current, setCurrent] = React.useState(binding)
         const [recording, setRecording] = React.useState(false)
         const [error, setError] = React.useState('')
+        const owner = React.useRef(Symbol('voice-shortcut-capture'))
+        const cardRef = React.useRef(null)
+        const changeRef = React.useRef(null)
+
+        const focusChangeButton = () => {
+          const node = changeRef.current
+          if (node !== null && typeof node?.focus === 'function') node.focus()
+        }
+        const stopRecording = () => {
+          setRecording(false)
+          setError('')
+          focusChangeButton()
+        }
 
         React.useEffect(() => {
           if (recording !== true) return undefined
-          capturing = true
+          captureOwner = owner.current
+
           const onCapture = (event) => {
-            if (event.isComposing === true || event.repeat === true) return
-            // Esc 退出录制，别把 Esc 记成快捷键
-            if (event.code === 'Escape' || event.key === 'Escape') {
+            if (event.repeat === true) {
               event.preventDefault()
               event.stopPropagation()
+              return
+            }
+            const decision = classifyCapture(event)
+            if (decision.kind === 'ignore') return
+            // Tab 不吞：让焦点能正常离开，否则就是键盘陷阱
+            if (decision.kind === 'release') {
               setRecording(false)
               setError('')
               return
             }
-            // 还在按修饰键：等真正的那个键
-            if (MODIFIER_CODES.has(event.code)) {
-              event.preventDefault()
-              event.stopPropagation()
-              return
-            }
             event.preventDefault()
             event.stopPropagation()
-            const candidate = normalizeBinding({
-              code: event.code,
-              alt: event.altKey === true,
-              ctrl: event.ctrlKey === true,
-              meta: event.metaKey === true,
-              shift: event.shiftKey === true,
-            })
-            if (candidate === undefined) {
-              setError(t('needModifier'))
+            if (decision.kind === 'escape') {
+              stopRecording()
               return
             }
-            if (writeBinding(candidate) !== true) {
+            if (decision.kind === 'error') {
+              setError(t(decision.key))
+              return
+            }
+            const result = writeBinding(decision.binding)
+            if (result === 'invalid') {
               setError(t('needModifier'))
               return
             }
             setCurrent({ ...binding })
             setRecording(false)
-            setError('')
+            setError(result === 'unpersisted' ? t('saveFailed') : '')
+            focusChangeButton()
           }
+
+          // 点卡片外面 / 窗口失焦：取消录制，别让插件一直处于"让路"状态
+          const onPointerDownAway = (event) => {
+            const card = cardRef.current
+            if (card !== null && typeof card?.contains === 'function' && card.contains(event.target) === true) return
+            setRecording(false)
+          }
+          const onBlur = () => setRecording(false)
+
           window.addEventListener('keydown', onCapture, true)
+          window.addEventListener('pointerdown', onPointerDownAway, true)
+          window.addEventListener('blur', onBlur)
           return () => {
-            capturing = false
+            if (captureOwner === owner.current) captureOwner = null
             window.removeEventListener('keydown', onCapture, true)
+            window.removeEventListener('pointerdown', onPointerDownAway, true)
+            window.removeEventListener('blur', onBlur)
           }
         }, [recording])
 
@@ -466,19 +615,21 @@ window.__ModuleLoader__.load({
           setCurrent({ ...binding })
           setRecording(false)
           setError('')
+          focusChangeButton()
         }
 
+        const statusId = 'dsh-voice-shortcut-status'
         const status = error.length > 0
-          ? React.createElement('p', { style: ERROR_STYLE, role: 'alert' }, error)
+          ? React.createElement('p', { id: statusId, role: 'alert', style: ERROR_STYLE }, error)
           : recording === true
-            ? React.createElement('p', { style: HINT_STYLE }, t('captureHint'))
+            ? React.createElement('p', { id: statusId, role: 'status', 'aria-live': 'polite', style: HINT_STYLE }, t('captureHint'))
             : isDefaultBinding(current) === true
-              ? React.createElement('p', { style: HINT_STYLE }, t('defaultLabel'))
+              ? React.createElement('p', { id: statusId, style: HINT_STYLE }, t('defaultLabel'))
               : null
 
         return React.createElement(
           'div',
-          { style: CARD_STYLE },
+          { ref: cardRef, style: CARD_STYLE },
           React.createElement(
             'div',
             { style: HEAD_STYLE },
@@ -492,24 +643,37 @@ window.__ModuleLoader__.load({
             React.createElement(
               'button',
               {
+                ref: changeRef,
                 type: 'button',
+                className: 'dsh-voice-shortcut-btn',
+                'aria-pressed': recording,
+                'aria-describedby': statusId,
                 onClick: () => {
+                  if (recording === true) {
+                    stopRecording()
+                    return
+                  }
                   setError('')
-                  setRecording((value) => value !== true)
+                  setRecording(true)
                 },
                 style: BUTTON_STYLE,
               },
-              recording === true ? t('press') : t('change'),
+              recording === true ? t('cancelRecording') : t('change'),
             ),
             isDefaultBinding(current) === true
               ? null
-              : React.createElement('button', { type: 'button', onClick: onReset, style: BUTTON_STYLE }, t('reset')),
+              : React.createElement(
+                'button',
+                { type: 'button', className: 'dsh-voice-shortcut-btn', onClick: onReset, style: SECONDARY_BUTTON_STYLE },
+                t('reset'),
+              ),
           ),
           status,
+          React.createElement('style', null, CARD_CSS),
         )
       }
 
-      // 插件设置卡片：设置 → 插件里的"插件配置"页（dshmarket 用的是同一个槽位）。
+      // 插件设置卡片：侧栏 Plugins 面板 → 本插件详情页的配置区（key 用包名，和 dshmarket 一致）。
       const settingsEntry = () => ({ name: 'plugins.bundle.config', key: 'dsh-voice-shortcut', locale: NS, inject: () => ({}) })
       try {
         ctx.slots.inject('plugins.bundle.config', () =>
@@ -520,21 +684,6 @@ window.__ModuleLoader__.load({
         )
       } catch (failure) {
         if (debug === true) console.warn('[voice-shortcut] plugins.bundle.config slot unavailable', String(failure))
-      }
-      // 设置 → 插件 的插件卡片列表里也放一份（两个入口指向同一张卡片，dshmarket 同样如此）。
-      try {
-        if (typeof ctx.inject === 'function') {
-          ctx.inject(['settingsScope'], (scoped) => {
-            scoped.slots.inject('settings.plugin.item', () =>
-              scoped.slots.register(
-                { name: 'settings.plugin.item', key: 'dsh-voice-shortcut', locale: NS, inject: () => ({}) },
-                () => React.createElement(ShortcutCard),
-              ),
-            )
-          })
-        }
-      } catch (failure) {
-        if (debug === true) console.warn('[voice-shortcut] settings.plugin.item slot unavailable', String(failure))
       }
 
       const press = (target) => {
@@ -551,7 +700,7 @@ window.__ModuleLoader__.load({
 
       const onKeydown = (event) => {
         // 设置面板正在录键：这一下按键归它，插件不许抢
-        if (capturing === true) return
+        if (captureOwner !== null) return
         if (event.isComposing === true || event.repeat === true) return
 
         // Esc：语音行开着就把它关掉（点那个 ×），免得"未识别到语音"让人只能去够鼠标。

@@ -180,6 +180,7 @@ const fakeReact = {
   createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
   useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
   useEffect: () => {},
+  useRef: (initial) => ({ current: initial }),
 }
 const plugin = captured.definition.factory((name) => {
   if (name === 'react') return fakeReact
@@ -194,24 +195,25 @@ check('inject', Array.isArray(plugin.inject) && plugin.inject.join(',') === 'slo
 const cleanups = []
 const registrations = []
 const localeText = {}
+const fakeLocale = {
+  register: (ns, text) => {
+    Object.assign(localeText, text.zh ?? {})
+    return () => {}
+  },
+  bind: (ns) => (key) => localeText[key] ?? key,
+}
 const ctx = {
   effect: (fn) => {
     const dispose = fn()
     cleanups.push(dispose)
     return dispose
   },
-  // 插件用 ctx.inject(['settingsScope'], scoped => ...) 拿设置里的作用域
+  // 插件用 ctx.inject(['locale'], scoped => ...) 等 locale 服务出现再注册字典
   inject: (deps, callback) => {
-    if (deps.includes('settingsScope')) callback({ slots: ctx.slots })
+    if (deps.includes('locale')) callback({ locale: fakeLocale })
   },
-  // 与真实运行一致：locale 通过 ctx.get('locale') 取，不作为注入服务。
-  get: (name) => {
-    if (name !== 'locale') return undefined
-    return {
-      register: (ns, text) => Object.assign(localeText, text.zh ?? {}),
-      bind: () => (key) => localeText[key] ?? key,
-    }
-  },
+  // 老路径：ctx.get('locale')。保留桩，插件不该再依赖它。
+  get: (name) => (name === 'locale' ? fakeLocale : undefined),
   slots: {
     inject: (name, install) => install(),
     register: (options, component) => {
@@ -227,12 +229,12 @@ const byName = (name) => registrations.find((item) => item.options.name === name
 
 check('inject' + ' (runtime)', true)
 check('no status-bar badge (user vetoed it)', byName('shell.bottom') === undefined, registrations.map((item) => item.options.name).join(','))
+check('locale dictionary registered', localeText.title === '语音输入快捷键', JSON.stringify(localeText.title))
 
-// 插件设置卡片：插件配置页 + 插件列表卡片，两个入口指向同一张卡
+// 插件设置卡片：只有 plugins.bundle.config 一个入口（0.2.2 没有 settings.plugin.item 槽）
 const settingsCard = byName('plugins.bundle.config')
 check('registers the plugin settings card', settingsCard !== undefined && settingsCard.options.key === 'dsh-voice-shortcut', String(settingsCard?.options.key))
-const pluginItem = byName('settings.plugin.item')
-check('registers the plugin list card', pluginItem !== undefined && pluginItem.options.key === 'dsh-voice-shortcut', String(pluginItem?.options.key))
+check('no phantom settings.plugin.item registration', byName('settings.plugin.item') === undefined, registrations.map((item) => item.options.name).join(','))
 // createElement 不渲染函数组件，这里手动调一次，静态渲染足够断言结构
 const list = byName('plugins.bundle.config').component({})
 const rendered = typeof list.type === 'function' ? list.type(list.props) : list
@@ -371,14 +373,41 @@ nodes = [makeRow('recording', [onlyCancel])]
 const noStop = press('KeyV')
 check('no stop button: never falls back to cancel', onlyCancel.events.length === 0 && noStop.prevented === false)
 
+// 9b) 非中英文界面：label 全不认识，按结构兜底，且绝不误点"取消"
+const germanMic = mountCollapsed('Diktat starten')
+const germanPress = press('KeyV')
+check('unknown language: structural fallback presses the mic', germanMic.events.join(',') === SEQUENCE && germanPress.prevented === true)
+
+const deCancel = makeButton('Abbrechen')
+const deStop = makeButton('Transkription stoppen')
+nodes = [makeRow('recording', [deCancel, deStop])]
+press('KeyV')
+check('unknown language: stop is the last button, never cancel', deStop.events.join(',') === SEQUENCE && deCancel.events.length === 0)
+
+const deCancel2 = makeButton('Abbrechen')
+const deRetry = makeButton('Erneut aufnehmen')
+nodes = [makeRow('feedback', [deCancel2, deRetry])]
+press('KeyV')
+check('unknown language: retry skips the leading cancel button', deRetry.events.join(',') === SEQUENCE && deCancel2.events.length === 0)
+
+const deCancel3 = makeButton('Abbrechen')
+const deRetry3 = makeButton('Erneut aufnehmen')
+nodes = [makeRow('feedback', [deCancel3, deRetry3])]
+const deEsc = press('Escape', { altKey: false, key: 'Escape' })
+check('unknown language: Esc closes via the first button', deCancel3.events.join(',') === SEQUENCE && deEsc.prevented === true)
+check('unknown language: Esc does not record again', deRetry3.events.length === 0)
+
 // 10) 自定义快捷键：设置页存下的组合键立即生效
 const control = sandbox.__VOICE_SHORTCUT__
 check('exposes a control object', control !== undefined && typeof control.setBinding === 'function')
 check('default binding is Alt+V', control.label() === 'Alt+V', control.label())
-check('binding without Ctrl/Alt/Meta rejected', control.setBinding({ code: 'KeyB', shift: true }) === false)
+check('binding without Ctrl/Alt/Meta rejected', control.setBinding({ code: 'KeyB', shift: true }) === 'invalid')
 check('binding unchanged after a rejected value', control.label() === 'Alt+V', control.label())
+check('editor shortcut (Ctrl+V) rejected', control.setBinding({ code: 'KeyV', ctrl: true }) === 'invalid', control.label())
+check('unusable key (Unidentified) rejected', control.setBinding({ code: 'Unidentified', alt: true }) === 'invalid', control.label())
+check('a bare modifier is not a binding', control.setBinding({ code: 'ShiftLeft', ctrl: true }) === 'invalid', control.label())
 
-check('custom binding accepted', control.setBinding({ code: 'KeyB', ctrl: true, shift: true }) === true)
+check('custom binding accepted', control.setBinding({ code: 'KeyB', ctrl: true, shift: true }) === 'ok')
 check('custom binding label', control.label() === 'Ctrl+Shift+B', control.label())
 check(
   'custom binding persisted to localStorage',
@@ -398,7 +427,45 @@ const afterReset = mountCollapsed()
 press('KeyV')
 check('Alt+V works again after reset', afterReset.events.join(',') === SEQUENCE)
 
-// 11) 卸载
+// 10b) 录制判定（设置卡片的 keydown 处理就是这个纯函数）
+function keystroke(code, init = {}) {
+  return {
+    code,
+    key: init.key ?? code,
+    altKey: init.altKey ?? false,
+    ctrlKey: init.ctrlKey ?? false,
+    metaKey: init.metaKey ?? false,
+    shiftKey: init.shiftKey ?? false,
+    isComposing: init.isComposing ?? false,
+    altGraph: init.altGraph ?? false,
+    getModifierState: (name) => name === 'AltGraph' && init.altGraph === true,
+  }
+}
+const decide = (event) => control.classifyCapture(event)
+
+check('capture: plain combo becomes a binding', JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))?.binding) === JSON.stringify({ code: 'KeyJ', alt: true, ctrl: true, meta: false, shift: false }), JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))))
+check('capture: Escape cancels', decide(keystroke('Escape'))?.kind === 'escape', JSON.stringify(decide(keystroke('Escape'))))
+check('capture: Tab releases instead of trapping focus', decide(keystroke('Tab'))?.kind === 'release', JSON.stringify(decide(keystroke('Tab'))))
+check('capture: AltGr refused', decide(keystroke('KeyE', { altKey: true, ctrlKey: true, altGraph: true }))?.key === 'altGraph', JSON.stringify(decide(keystroke('KeyE', { altKey: true, ctrlKey: true, altGraph: true }))))
+check('capture: Ctrl+V refused as an editor shortcut', decide(keystroke('KeyV', { ctrlKey: true }))?.key === 'reserved', JSON.stringify(decide(keystroke('KeyV', { ctrlKey: true }))))
+check('capture: modifier alone is not enough', decide(keystroke('ShiftLeft', { shiftKey: true }))?.key === 'modifierOnly', JSON.stringify(decide(keystroke('ShiftLeft', { shiftKey: true }))))
+check('capture: letter without modifier refused', decide(keystroke('KeyG'))?.key === 'needModifier', JSON.stringify(decide(keystroke('KeyG'))))
+check('capture: IME composing ignored', decide(keystroke('KeyG', { isComposing: true }))?.kind === 'ignore')
+
+// 10c) localStorage 存不下：本机照样生效，只是要提示
+const realStorage = sandbox.localStorage
+sandbox.localStorage = {
+  getItem: () => null,
+  setItem: () => {
+    throw new Error('quota')
+  },
+  removeItem: () => {},
+}
+check('unpersisted binding still activates', control.setBinding({ code: 'KeyM', alt: true }) === 'unpersisted' && control.label() === 'Alt+M', control.label())
+sandbox.localStorage = realStorage
+control.resetBinding()
+
+// 卸载
 const before = listeners.window.filter((item) => item.type === 'keydown').length
 const unmounted = cleanups.filter((item) => typeof item === 'function').pop()
 if (typeof unmounted === 'function') unmounted()

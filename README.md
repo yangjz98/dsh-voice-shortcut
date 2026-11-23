@@ -4,7 +4,7 @@
 
 Keyboard shortcuts for the **built-in voice input button** in the DSH (DeepSeek Harness) desktop app.
 
-Press `Alt+V` to start recording, press it again to stop and transcribe. The transcript is inserted at the cursor. The plugin does not record, does not transcribe, and adds no UI of its own.
+Press `Alt+V` to start recording, press it again to stop and transcribe. The transcript is inserted at the cursor. The plugin does not record and does not transcribe; the only UI it adds is a shortcut card on the plugin's detail page (no status-bar badge).
 
 > This plugin only translates a key press into a click on the built-in microphone button. Recording and transcription are done entirely by DSH's bundled `voice-input` plugin, so the behaviour is exactly what you get by clicking with a mouse.
 
@@ -12,12 +12,21 @@ Press `Alt+V` to start recording, press it again to stop and transcribe. The tra
 
 | Key | Idle | Recording | Transcribing | Unrecognized / failed |
 | --- | --- | --- | --- | --- |
-| `Alt+V` | Click the microphone, start recording | Click **Stop and transcribe**, insert text at cursor | Do nothing (avoids cancelling an in-flight result) | Click **Record again** in the row, start the next take |
+| `Alt+V` (configurable) | Click the microphone, start recording | Click **Stop and transcribe**, insert text at cursor | Do nothing (avoids cancelling an in-flight result) | Click **Record again** in the row, start the next take |
 | `Esc` | Not intercepted, passed to the app | Click **×**, cancel recording | Click **×**, cancel transcription | Click **×**, dismiss the row |
 
 `Esc` is only claimed while the voice row is actually open, so the existing `Esc Esc` stop-generation shortcut keeps working.
 
-The listener is attached on `window` in the **capture phase**, so it also works while the composer has focus. It fires only when all of these hold: `altKey` is set, no `ctrl` / `meta` / `shift`, `code === 'KeyV'`, not inside an IME composition, and not an auto-repeat.
+The listener is attached on `window` in the **capture phase**, so it also works while the composer has focus. It fires only when `code` matches the binding, all four modifiers match exactly, it is not inside an IME composition, and it is not an auto-repeat.
+
+## Configuring the shortcut
+
+Plugin manager page → `dsh-voice-shortcut` detail → the **Voice input shortcut** card. Click **Change shortcut** and press the new combination; it applies immediately, no restart.
+
+- At least one of `Ctrl`, `Alt`, or `Win` (⌘ on macOS) is required, otherwise plain typing would trigger it.
+- `AltGr` combinations and common editor shortcuts (`Ctrl+V`, `Ctrl+C`, `Ctrl+Z`, …) are refused — otherwise pasting would start a recording.
+- The binding lives in browser `localStorage` under `dsh-voice-shortcut:binding` and only affects this machine. If storage is unavailable the binding still applies for the session and the card says so.
+- **Reset to default** clears storage and returns to `Alt+V`.
 
 ## Why buttons are selected by `aria-label`
 
@@ -31,10 +40,10 @@ Once the voice row is expanded there are **two** round buttons with completely d
 So "the second `Alt+V` just ended everything without transcribing" means the × was clicked. This plugin therefore:
 
 1. reads the phase from `[data-voice-activity]`;
-2. while `recording`, looks **only** for a button labelled `Stop and transcribe` / `停止并识别`, and clicks nothing if it is missing (never degrades to clicking ×);
+2. while `recording`, looks **only** for a button labelled `Stop and transcribe` / `停止并识别`; when the label is unknown (another UI language) it uses the row's last button (× is always first), and clicks nothing if the row has a single button — it never degrades to clicking ×;
 3. while `transcribing` / `requesting`, swallows the key but clicks nothing;
-4. in any other open phase (`feedback`), tries **Record again**, then **Start recording**, then falls back to any enabled button in the row that is not cancel/discard;
-5. when the row is closed, clicks `span[class*="triggerAnchor"] > button` (labelled `Start recording`, or `Set up voice input` when the model is not ready — that opens the setup guide rather than silently doing nothing).
+4. in any other open phase (`feedback`), tries **Record again**, then **Start recording**, then falls back to an enabled button in the row that is neither the first (cancel) one nor a menu trigger;
+5. when the row is closed, clicks `span[class*="triggerAnchor"] > button` (labelled `Start recording`, or `Set up voice input` when the model is not ready — that opens the setup guide rather than silently doing nothing); with an unknown label it uses the first enabled button in the same anchor.
 
 Each press dispatches the full `pointerdown → mousedown → pointerup → mouseup → click` sequence, because the button's `onMouseDown` calls `preventDefault()` and a bare `click` may not reach React's `onClick`.
 
@@ -87,13 +96,10 @@ npm install /absolute/path/to/dsh-voice-shortcut-1.0.0.tgz
 
 Open DevTools with `Ctrl+Shift+I`:
 
-- `[voice-shortcut] client plugin loaded` → the plugin is loaded;
-- `window.__VOICE_SHORTCUT__` is `{ loaded: true, phase: 'apply' }` → it registered;
-- every key press logs one line such as
+- `window.__VOICE_SHORTCUT__` exists (`{ loaded: true, phase: 'apply', binding, label, setBinding, classifyCapture, resetBinding }`) → the plugin registered; `label()` is the binding currently in force.
+- Debug logging is off by default. To see key-press logs, run `globalThis.__VOICE_SHORTCUT_DEBUG__ = true` in the console and reload. Each press then logs one line such as
   `[voice-shortcut] stop → phase=recording action=stop target=停止并识别 rowButtons=[取消 | 停止并识别]`,
   which tells you the phase, the button that was clicked, and every button present in the row.
-
-Debug logging is on by default. To silence it, set `globalThis.__VOICE_SHORTCUT_DEBUG__ = false`.
 
 > The desktop GUI is behind a token gateway (a cookie-less request returns `dsh web authentication required`), so an external browser cannot open it — the console is only reachable inside the DSH window.
 
@@ -105,12 +111,13 @@ node tests/client-harness.mjs client.js      # or: npm test
 
 `tests/client-harness.mjs` builds a fake DOM, a fake `__ModuleLoader__` and a fake React inside `node:vm`. It covers:
 
-loader id and inject, the status-bar self-check, the capture-phase listener, clicking the microphone when idle, **clicking stop (not cancel) while recording**, doing nothing while transcribing, clicking *Record again* in the `feedback` phase, never clicking cancel when there is no retry button, the unknown-label fallback, `Esc` clicking × in `feedback` and while recording, `Esc` being passed through when no row is open, still clicking the microphone when the model is not ready, ignoring `Alt+Shift+V` / `Ctrl+Alt+V` / IME composition / auto-repeat / other keys, re-resolving the button after a DOM remount, not consuming the key when no button exists, not clicking a disabled microphone, never falling back to cancel when the stop button is missing, and removing the listener on teardown.
+loader id and inject, no status-bar badge, the settings card registration and its static render, the capture-phase listener, clicking the microphone when idle, **clicking stop (not cancel) while recording**, doing nothing while transcribing, clicking *Record again* in the `feedback` phase, never clicking cancel when there is no retry button, structural fallbacks when the UI language is unknown (German), `Esc` clicking × in `feedback` and while recording, `Esc` being passed through when no row is open, still clicking the microphone when the model is not ready, ignoring `Alt+Shift+V` / `Ctrl+Alt+V` / IME composition / auto-repeat / other keys, re-resolving the button after a DOM remount, not consuming the key when no button exists, not clicking a disabled microphone, never falling back to cancel when the stop button is missing, custom-binding validation and persistence, the binding staying active when `localStorage` throws, the key-capture classifier (`Esc` / `Tab` / `AltGr` / `Ctrl+V` / bare modifier / bare letter / IME), and removing the listener on teardown.
 
 ## Limitations
 
 - Works only while the DSH desktop window has focus. A truly global hotkey (active while another window has focus) requires a change in the desktop main process and is outside the reach of a web plugin.
-- Depends on the built-in `voice-input` DOM anchors and labels (`span[class*="triggerAnchor"]`, `[data-voice-activity]`, `开始录音` / `停止并识别` / `重新录音` / `取消`). If upstream changes the anchors or the language, update the label table at the top of `client.js`; when a button cannot be recognized the shortcut fails silently and never mis-clicks ×.
+- The shortcut card uses the `plugins.bundle.config` slot, so it lives on the **bundle detail page in the plugin manager**. DSH 0.2.2 only renders the apps' own tabs under *Settings → Plugins* (there is no `settings.plugin.item` slot), so the card does not appear there.
+- Depends on the built-in `voice-input` DOM anchors and labels (`span[class*="triggerAnchor"]`, `[data-voice-activity]`, `开始录音` / `停止并识别` / `重新录音` / `取消`). If upstream changes the anchors or the language, update the label table at the top of `client.js`; when a label cannot be recognized the structural fallbacks (last button / skip the first) still avoid clicking ×.
 
 ## License
 

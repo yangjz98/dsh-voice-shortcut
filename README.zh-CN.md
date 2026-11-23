@@ -4,7 +4,7 @@
 
 给 DSH（DeepSeek Harness）桌面端**自带的语音输入按钮**加键盘快捷键。
 
-按 `Alt+V` 开始录音，再按一次停止并识别；识别结果直接插入光标处。本插件不自己录音、不自己识别、不新增任何界面。
+按 `Alt+V` 开始录音，再按一次停止并识别；识别结果直接插入光标处。本插件不自己录音、不自己识别，界面上只有插件详情页里的一张快捷键卡片（状态栏不加任何标记）。
 
 > 本插件只是"按键盘 → 点内置那个麦克风按钮"。麦克风、录音、识别全部由 DSH 内置的 voice-input 插件完成，所以行为和你用鼠标点完全一致。
 
@@ -12,12 +12,21 @@
 
 | 按键 | 空闲 | 录音中 | 识别中 | 未识别到语音 / 识别失败 |
 | --- | --- | --- | --- | --- |
-| `Alt+V` | 点麦克风，开始录音 | 点「停止并识别」，文字插入光标处 | 不点（防止误取消） | 点行里的「重新录音」，直接开始下一轮 |
+| `Alt+V`（可改） | 点麦克风，开始录音 | 点「停止并识别」，文字插入光标处 | 不点（防止误取消） | 点行里的「重新录音」，直接开始下一轮 |
 | `Esc` | 不拦截，交回应用 | 点 × 取消录音 | 点 × 取消识别 | 点 × 关掉这一行 |
 
 `Esc` 只在语音行真的开着时才会被拦下，所以 `Esc Esc` 停止生成的原有能力不受影响。
 
-按键监听挂在 `window` 的**捕获阶段**，输入框有焦点时同样生效。只有同时满足「`altKey` 为真」「没有 `ctrl` / `meta` / `shift`」「`code === 'KeyV'`」「不在输入法组合中」「不是长按重复」才会触发。
+按键监听挂在 `window` 的**捕获阶段**，输入框有焦点时同样生效。触发条件是「`code` 与绑定一致」「`alt` / `ctrl` / `meta` / `shift` 四个修饰键与绑定完全一致」「不在输入法组合中」「不是长按重复」。
+
+## 自定义快捷键
+
+插件管理页 → `dsh-voice-shortcut` 详情 → 配置区里的「语音输入快捷键」卡片：点「修改快捷键」，直接按新组合键即可，改完立刻生效，不用重启。
+
+- 至少包含 `Ctrl`、`Alt` 或 `Win`（macOS 是 `⌘`）之一，否则在输入框里打字就会误触发。
+- 拒绝 `AltGr` 组合（Windows 上是 `Ctrl+Alt`，会和打特殊字符冲突）和编辑器常用键（`Ctrl+V`/`Ctrl+C`/`Ctrl+Z` 等，否则粘贴会变成录音）。
+- 绑定存在浏览器 `localStorage` 的 `dsh-voice-shortcut:binding`，只影响本机；存不下时本次会话仍生效，卡片会提示刷新后会恢复默认。
+- 卡片上的「恢复默认」清掉存储，回到 `Alt+V`。
 
 ## 为什么按 `aria-label` 找按钮
 
@@ -31,10 +40,10 @@ voice-input 展开后那一行里有**两个**圆钮，职责完全不同：
 所以"再按一次 Alt+V 直接结束了、不能识别"就是点到了那个 ×。本插件按这个规则挑按钮：
 
 1. 先读 `[data-voice-activity]` 的阶段；
-2. `recording` 时只找 label 为 `停止并识别` / `Stop and transcribe` 的按钮，**找不到就什么都不点**，绝不退化成点 ×；
+2. `recording` 时只找 label 为 `停止并识别` / `Stop and transcribe` 的按钮；label 不认识（别的语言）时取行里最后一个按钮（× 永远在最前），行里只有一个按钮就什么都不点，绝不退化成点 ×；
 3. `transcribing` / `requesting` 时吞掉按键但不点任何东西；
-4. 其它已打开的阶段（`feedback`）先找「重新录音」，再找「开始录音」，最后兜底取行里除取消/丢弃之外的按钮；
-5. 行没开时点 `span[class*="triggerAnchor"] > button`（label 是 `开始录音`；模型没就绪时是 `打开语音输入引导`，点了会打开安装引导，快捷键不会失效）。
+4. 其它已打开的阶段（`feedback`）先找「重新录音」，再找「开始录音」，最后兜底取行里除第一个（取消）之外、不带 `aria-haspopup` 的按钮；
+5. 行没开时点 `span[class*="triggerAnchor"] > button`（label 是 `开始录音`；模型没就绪时是 `打开语音输入引导`，点了会打开安装引导，快捷键不会失效）；label 不认识时退回到同一个位置上的第一个可点按钮。
 
 点击时补齐 `pointerdown → mousedown → pointerup → mouseup → click` 全套事件：按钮的 `onMouseDown` 里带了 `preventDefault()`，只派发 `click` 不一定触得到 React 的 `onClick`。
 
@@ -86,13 +95,10 @@ npm install /绝对路径/dsh-voice-shortcut-1.0.0.tgz
 
 `Ctrl+Shift+I` 打开控制台：
 
-- 看到 `[voice-shortcut] client plugin loaded` → 插件已加载；
-- `window.__VOICE_SHORTCUT__` 为 `{ loaded: true, phase: 'apply' }` → 已注册；
-- 每次按键会打印一行，形如
+- `window.__VOICE_SHORTCUT__` 存在（`{ loaded: true, phase: 'apply', binding, label, setBinding, classifyCapture, resetBinding }`）→ 插件已注册；`label()` 是当前生效的组合键。
+- 调试日志默认关闭；要看按键日志，先在控制台执行 `globalThis.__VOICE_SHORTCUT_DEBUG__ = true` 再刷新页面。开启后每次按键会打印一行，形如
   `[voice-shortcut] stop → phase=recording action=stop target=停止并识别 rowButtons=[取消 | 停止并识别]`，
   直接告诉你此刻的阶段、点的是哪个按钮、行里有哪些按钮。
-
-调试日志默认开启。想关掉，先设 `globalThis.__VOICE_SHORTCUT_DEBUG__ = false`。
 
 > 桌面端 GUI 有 token 网关（无 cookie 返回 `dsh web authentication required`），外部浏览器打不开，控制台只在 DSH 窗口里能看。
 
@@ -104,12 +110,13 @@ node tests/client-harness.mjs client.js      # 或 npm test
 
 `tests/client-harness.mjs` 用 `node:vm` 搭了假 DOM / 假 `__ModuleLoader__` / 假 React，覆盖：
 
-loader id 与 inject、状态栏自检、捕获阶段监听、空闲点麦克风、**录音中只点停止不点取消**、识别中不点、`feedback` 点重新录音、`feedback` 无重录时也不点取消、文案不认识时的兜底选择、`Esc` 在 `feedback` / 录音中分别点 ×、行没开时 `Esc` 放行、模型未就绪仍能点、`Alt+Shift+V` / `Ctrl+Alt+V` / 组合输入 / 长按重复 / 其它键不触发、DOM 重挂后重新找到按钮、没有按钮不抛错也不吃键、`disabled` 不点、**没有停止按钮时不退化成点取消**、卸载后移除监听。
+loader id 与 inject、不注册状态栏小标、设置卡片注册与静态渲染、捕获阶段监听、空闲点麦克风、**录音中只点停止不点取消**、识别中不点、`feedback` 点重新录音、`feedback` 无重录时也不点取消、label 不认识时（德语界面）三种阶段的结构兜底、`Esc` 在 `feedback` / 录音中分别点 ×、行没开时 `Esc` 放行、模型未就绪仍能点、`Alt+Shift+V` / `Ctrl+Alt+V` / 组合输入 / 长按重复 / 其它键不触发、DOM 重挂后重新找到按钮、没有按钮不抛错也不吃键、`disabled` 不点、**没有停止按钮时不退化成点取消**、自定义绑定的校验与持久化、`localStorage` 存不下时仍生效、录键判定（Esc / Tab / AltGr / `Ctrl+V` / 单修饰键 / 纯字母 / 输入法组合）、卸载后移除监听。
 
 ## 已知限制
 
 - 只在 DSH 桌面端窗口有焦点时生效。系统级全局热键（窗口失焦也能触发）需要改桌面端主进程，不在 web 插件能力范围内。
-- 依赖 voice-input 的 DOM 锚点与文案（`span[class*="triggerAnchor"]`、`[data-voice-activity]`、`开始录音` / `停止并识别` / `重新录音` / `取消`）。官方改锚点或改语言时需要同步 `client.js` 顶部的 label 表；认不出按钮时快捷键静默失效，不会误点到 ×。
+- 快捷键卡片用 `plugins.bundle.config` 槽位，挂在**插件管理页的 bundle 详情**里。DSH 0.2.2 的「设置 → 插件」只渲染应用自己的 tab（没有 `settings.plugin.item` 这个槽），所以卡片不会出现在那个页面。
+- 依赖 voice-input 的 DOM 锚点与文案（`span[class*="triggerAnchor"]`、`[data-voice-activity]`、`开始录音` / `停止并识别` / `重新录音` / `取消`）。官方改锚点或改语言时需要同步 `client.js` 顶部的 label 表；认不出文案时按结构兜底（取最后一个 / 跳过第一个按钮），仍然避开 ×。
 
 ## License
 
