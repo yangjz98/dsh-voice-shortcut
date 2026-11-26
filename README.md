@@ -1,6 +1,6 @@
 # dsh-voice-shortcut
 
-[English](README.md) | [简体中文](README.zh-CN.md)
+[English](https://github.com/yangjz98/dsh-voice-shortcut/blob/main/README.md) | [简体中文](https://github.com/yangjz98/dsh-voice-shortcut/blob/main/README.zh-CN.md)
 
 Keyboard shortcuts for the **built-in voice input button** in the DSH (DeepSeek Harness) desktop app.
 
