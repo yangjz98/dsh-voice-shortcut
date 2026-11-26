@@ -241,21 +241,33 @@ const rendered = typeof list.type === 'function' ? list.type(list.props) : list
 const keyChip = rendered.children?.[0]?.children?.[1]?.children?.[0]
 check('settings card renders a shortcut value', keyChip === 'LAlt+V', JSON.stringify(keyChip))
 check('settings card offers a change button', typeof rendered.children?.[2]?.children?.[0]?.props?.onClick === 'function')
+const strictToggle = rendered.children?.[3]?.children?.[0]
+check('settings card offers the side toggle', strictToggle?.props?.type === 'checkbox' && strictToggle?.props?.checked === true, JSON.stringify(strictToggle?.props))
 check('settings card hidden in summary view', settingsCard.component({ view: 'summary' }) === null)
 
 const keydowns = listeners.window.filter((item) => item.type === 'keydown')
 check('capture-phase keydown listener', keydowns.length === 1 && keydowns[0].capture === true, `count=${keydowns.length}`)
 
-/** 直接给插件发一次修饰键事件（插件靠它跟踪左右 Alt）。 */
-function fireAlt(code, type) {
+/** 修饰键的物理 code：插件靠这些 keydown/keyup 跟踪左右。 */
+const MOD_CODES = {
+  ctrl: { left: 'ControlLeft', right: 'ControlRight' },
+  alt: { left: 'AltLeft', right: 'AltRight' },
+  shift: { left: 'ShiftLeft', right: 'ShiftRight' },
+  meta: { left: 'MetaLeft', right: 'MetaRight' },
+}
+const MOD_KEYS = { ctrl: 'Control', alt: 'Alt', shift: 'Shift', meta: 'Meta' }
+
+/** 直接给插件发一次修饰键事件（插件靠它跟踪每一侧的按下状态）。 */
+function fireMod(code, type) {
+  const mod = Object.keys(MOD_CODES).find((name) => MOD_CODES[name].left === code || MOD_CODES[name].right === code)
   const event = {
     code,
     type,
-    key: 'Alt',
-    altKey: true,
-    ctrlKey: false,
-    metaKey: false,
-    shiftKey: false,
+    key: MOD_KEYS[mod] ?? 'Alt',
+    altKey: mod === 'alt',
+    ctrlKey: mod === 'ctrl',
+    metaKey: mod === 'meta',
+    shiftKey: mod === 'shift',
     repeat: false,
     isComposing: false,
     prevented: false,
@@ -273,23 +285,33 @@ function fireAlt(code, type) {
   return event
 }
 
-/** 抬起两侧 Alt：每次按键前先清状态，测试之间不会互相污染。 */
-function releaseAlt() {
-  fireAlt('AltLeft', 'keyup')
-  fireAlt('AltRight', 'keyup')
+/** 抬起所有修饰键：每次按键前先清状态，测试之间不会互相污染。 */
+function releaseMods() {
+  for (const name of Object.keys(MOD_CODES)) {
+    fireMod(MOD_CODES[name].left, 'keyup')
+    fireMod(MOD_CODES[name].right, 'keyup')
+  }
 }
 
+/**
+ * 按一次组合键。init.sides 指定每个修饰键按的是哪一侧，例如
+ * `{ altKey: true, ctrlKey: true, sides: { ctrl: 'right' } }`。
+ */
 function press(code, init = {}) {
-  if (init.reset !== false) releaseAlt()
-  const altHeld = init.altKey ?? true
-  if (altHeld === true) fireAlt((init.altSide ?? 'left') === 'right' ? 'AltRight' : 'AltLeft', 'keydown')
+  if (init.reset !== false) releaseMods()
+  const sides = init.sides ?? {}
+  const held = { ctrl: init.ctrlKey ?? false, alt: init.altKey ?? true, shift: init.shiftKey ?? false, meta: init.metaKey ?? false }
+  for (const name of Object.keys(held)) {
+    if (held[name] !== true) continue
+    fireMod(MOD_CODES[name][sides[name] ?? 'left'], 'keydown')
+  }
   const event = {
     code,
     key: init.key ?? code,
-    altKey: altHeld,
-    ctrlKey: init.ctrlKey ?? false,
-    metaKey: init.metaKey ?? false,
-    shiftKey: init.shiftKey ?? false,
+    altKey: held.alt,
+    ctrlKey: held.ctrl,
+    metaKey: held.meta,
+    shiftKey: held.shift,
     repeat: init.repeat ?? false,
     isComposing: init.isComposing ?? false,
     prevented: false,
@@ -448,7 +470,15 @@ check('custom binding accepted', control.setBinding({ code: 'KeyB', ctrl: true, 
 check('custom binding label', control.label() === 'Ctrl+Shift+B', control.label())
 check(
   'custom binding persisted to localStorage',
-  storage.get('dsh-voice-shortcut:binding') === JSON.stringify({ code: 'KeyB', alt: false, altSide: 'any', ctrl: true, meta: false, shift: true }),
+  storage.get('dsh-voice-shortcut:binding') === JSON.stringify({
+    code: 'KeyB',
+    ctrl: true,
+    alt: false,
+    shift: true,
+    meta: false,
+    sides: { ctrl: 'any', alt: 'any', shift: 'any', meta: 'any' },
+    strictSides: true,
+  }),
   storage.get('dsh-voice-shortcut:binding'),
 )
 
@@ -464,25 +494,51 @@ const afterReset = mountCollapsed()
 press('KeyV')
 check('Alt+V works again after reset', afterReset.events.join(',') === SEQUENCE)
 
-// 10a2) 左右 Alt 分开算：右 Alt 留给别的程序
+// 10a2) 左右分开算：右侧留给别的程序
 const leftOnly = mountCollapsed()
-const rightPress = press('KeyV', { altSide: 'right' })
+const rightPress = press('KeyV', { sides: { alt: 'right' } })
 check('right Alt+V does not fire the left-Alt binding', rightPress.prevented === false && leftOnly.events.length === 0)
-const leftPress = press('KeyV', { altSide: 'left' })
+const leftPress = press('KeyV', { sides: { alt: 'left' } })
 check('left Alt+V still fires', leftPress.prevented === true && leftOnly.events.length === 5)
-releaseAlt()
-fireAlt('AltLeft', 'keydown')
-fireAlt('AltRight', 'keydown')
+releaseMods()
+fireMod('AltLeft', 'keydown')
+fireMod('AltRight', 'keydown')
 const both = press('KeyV', { reset: false })
 check('both Alt keys held: no match', both.prevented === false)
-releaseAlt()
+releaseMods()
 
-check('right-Alt binding accepted', control.setBinding({ code: 'KeyV', alt: true, altSide: 'right' }) === 'ok' && control.label() === 'RAlt+V', control.label())
+check('right-side binding accepted', control.setBinding({ code: 'KeyV', alt: true, sides: { alt: 'right' } }) === 'ok' && control.label() === 'RAlt+V', control.label())
 const rightBinding = mountCollapsed()
-const useRight = press('KeyV', { altSide: 'right' })
+const useRight = press('KeyV', { sides: { alt: 'right' } })
 check('right-Alt binding fires on the right Alt', useRight.prevented === true && rightBinding.events.length === 5)
-const useLeft = press('KeyV', { altSide: 'left' })
+const useLeft = press('KeyV', { sides: { alt: 'left' } })
 check('right-Alt binding ignores the left Alt', useLeft.prevented === false)
+
+// Ctrl / Shift / Meta 也分左右
+check('left-Ctrl binding accepted', control.setBinding({ code: 'KeyB', ctrl: true, sides: { ctrl: 'left' } }) === 'ok' && control.label() === 'LCtrl+B', control.label())
+const ctrlLeft = mountCollapsed()
+const ctrlLeftPress = press('KeyB', { altKey: false, ctrlKey: true, sides: { ctrl: 'left' } })
+check('left-Ctrl binding fires on the left Ctrl', ctrlLeftPress.prevented === true && ctrlLeft.events.length === 5)
+const ctrlRightPress = press('KeyB', { altKey: false, ctrlKey: true, sides: { ctrl: 'right' } })
+check('left-Ctrl binding ignores the right Ctrl', ctrlRightPress.prevented === false)
+
+check('left-Shift binding accepted', control.setBinding({ code: 'KeyB', shift: true, alt: true, sides: { alt: 'left', shift: 'right' } }) === 'ok' && control.label() === 'LAlt+RShift+B', control.label())
+const shiftBinding = mountCollapsed()
+const shiftLeftPress = press('KeyB', { shiftKey: true, sides: { alt: 'left', shift: 'left' } })
+check('right-Shift binding ignores the left Shift', shiftLeftPress.prevented === false)
+const shiftRightPress = press('KeyB', { shiftKey: true, sides: { alt: 'left', shift: 'right' } })
+check('right-Shift binding fires on the right Shift', shiftRightPress.prevented === true && shiftBinding.events.length === 5)
+
+// 关掉"区分左右"：任一侧都算
+check('strictSides can be turned off', control.setBinding({ code: 'KeyV', alt: true, sides: { alt: 'left' }, strictSides: false }) === 'ok' && control.label() === 'Alt+V', control.label())
+const relaxed = mountCollapsed()
+press('KeyV', { sides: { alt: 'right' } })
+check('relaxed binding accepts either Alt side', relaxed.events.length === 5)
+press('KeyV', { sides: { alt: 'left' } })
+check('relaxed binding still accepts the recorded side', relaxed.events.length === 10)
+
+// 老版本存的 altSide 继续有效（升级不该让用户的绑定失效）
+check('legacy altSide still honoured', control.setBinding({ code: 'KeyV', alt: true, altSide: 'right' }) === 'ok' && control.label() === 'RAlt+V', control.label())
 control.resetBinding()
 
 // 10b) 录制判定（设置卡片的 keydown 处理就是这个纯函数）
@@ -499,13 +555,35 @@ function keystroke(code, init = {}) {
     getModifierState: (name) => name === 'AltGraph' && init.altGraph === true,
   }
 }
-const LEFT_HELD = { left: true, right: false }
-const RIGHT_HELD = { left: false, right: true }
-const decide = (event, held) => control.classifyCapture(event, held ?? LEFT_HELD)
 
-check('capture: plain combo becomes a binding', JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))?.binding) === JSON.stringify({ code: 'KeyJ', alt: true, altSide: 'left', ctrl: true, meta: false, shift: false }), JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))))
-check('capture: right Alt is recorded as the right side', decide(keystroke('KeyJ', { altKey: true }), RIGHT_HELD)?.binding?.altSide === 'right', JSON.stringify(decide(keystroke('KeyJ', { altKey: true }), RIGHT_HELD)))
-check('capture: no side tracked falls back to the left Alt', decide(keystroke('KeyJ', { altKey: true }), { left: false, right: false })?.binding?.altSide === 'left')
+/** 造一份"哪几个修饰键的哪一侧按着"的跟踪状态。 */
+function mods(...pairs) {
+  const held = {
+    ctrl: { left: false, right: false },
+    alt: { left: false, right: false },
+    shift: { left: false, right: false },
+    meta: { left: false, right: false },
+  }
+  for (const [name, side] of pairs) held[name][side] = true
+  return held
+}
+const LEFT_ALT = mods(['alt', 'left'])
+const decide = (event, held) => control.classifyCapture(event, held ?? LEFT_ALT)
+
+const plain = decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }), mods(['ctrl', 'left'], ['alt', 'left']))?.binding
+check('capture: plain combo becomes a binding', JSON.stringify(plain) === JSON.stringify({
+  code: 'KeyJ',
+  ctrl: true,
+  alt: true,
+  shift: false,
+  meta: false,
+  sides: { ctrl: 'left', alt: 'left', shift: 'any', meta: 'any' },
+  strictSides: true,
+}), JSON.stringify(plain))
+check('capture: right Alt is recorded as the right side', decide(keystroke('KeyJ', { altKey: true }), mods(['alt', 'right']))?.binding?.sides?.alt === 'right')
+check('capture: right Ctrl is recorded as the right side', decide(keystroke('KeyJ', { ctrlKey: true }), mods(['ctrl', 'right']))?.binding?.sides?.ctrl === 'right')
+check('capture: left Shift is recorded as the left side', decide(keystroke('KeyJ', { shiftKey: true, altKey: true }), mods(['alt', 'left'], ['shift', 'left']))?.binding?.sides?.shift === 'left')
+check('capture: untracked modifier falls back to any', decide(keystroke('KeyJ', { altKey: true }), mods())?.binding?.sides?.alt === 'any')
 check('capture: Escape cancels', decide(keystroke('Escape'))?.kind === 'escape', JSON.stringify(decide(keystroke('Escape'))))
 check('capture: Tab releases instead of trapping focus', decide(keystroke('Tab'))?.kind === 'release', JSON.stringify(decide(keystroke('Tab'))))
 check('capture: AltGr refused', decide(keystroke('KeyE', { altKey: true, ctrlKey: true, altGraph: true }))?.key === 'altGraph', JSON.stringify(decide(keystroke('KeyE', { altKey: true, ctrlKey: true, altGraph: true }))))
@@ -514,7 +592,18 @@ check('capture: modifier alone is not enough', decide(keystroke('ShiftLeft', { s
 check('capture: letter without modifier refused', decide(keystroke('KeyG'))?.key === 'needModifier', JSON.stringify(decide(keystroke('KeyG'))))
 check('capture: IME composing ignored', decide(keystroke('KeyG', { isComposing: true }))?.kind === 'ignore')
 
-// 10c) localStorage 存不下：本机照样生效，只是要提示
+// 10c) 卡片上的「区分左右」开关：关掉后连默认绑定也接受任一侧
+control.resetBinding()
+strictToggle.props.onChange()
+check('side switch turns the default binding loose', control.label() === 'Alt+V', control.label())
+const relaxedDefault = mountCollapsed()
+press('KeyV', { sides: { alt: 'right' } })
+check('loose default fires on the right Alt too', relaxedDefault.events.length === 5)
+press('KeyV', { sides: { alt: 'left' } })
+check('loose default still fires on the left Alt', relaxedDefault.events.length === 10)
+control.resetBinding()
+
+// 10d) localStorage 存不下：本机照样生效，只是要提示
 const realStorage = sandbox.localStorage
 sandbox.localStorage = {
   getItem: () => null,

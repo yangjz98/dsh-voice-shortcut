@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         change: '修改快捷键',
         cancelRecording: '取消录制',
         reset: '恢复默认',
-        captureHint: `请按下新的组合键（至少包含 Ctrl、Alt 或 ${META_LABEL}），Esc 取消。`,
+        captureHint: '请按下新的组合键（按哪一侧的修饰键就记哪一侧），Esc 取消。',
         needModifier: `这个组合键不能用：至少要包含 Ctrl、Alt 或 ${META_LABEL}，否则在输入框里打字会误触发。`,
         needKey: '这个键无法识别（可能是输入法或系统占用的键），请换一个。',
         modifierOnly: '只按修饰键不算，请再按一个字母、数字或功能键。',
@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
         reserved: '这个组合键是系统或编辑器的常用快捷键（复制、粘贴、撤销等），请换一个。',
         saveFailed: '已在本机生效，但浏览器存储不可用，刷新后会恢复默认。',
         defaultLabel: '当前为默认按键',
+        strictLabel: '区分左右修饰键（左/右 Ctrl、Alt、Shift、Win 算不同的键）',
       },
       en: {
         title: 'Voice input shortcut',
@@ -71,7 +72,7 @@ window.__ModuleLoader__.load({
         change: 'Change shortcut',
         cancelRecording: 'Cancel recording',
         reset: 'Reset to default',
-        captureHint: 'Press the new combination (include Ctrl, Alt, or ⌘). Esc cancels.',
+        captureHint: 'Press the new combination (whichever side you press is the side recorded). Esc cancels.',
         needModifier: 'That combination cannot be used: include Ctrl, Alt, or ⌘, otherwise typing in the composer triggers it.',
         needKey: 'That key cannot be identified; try another one.',
         modifierOnly: 'Modifier keys alone are not enough; press a letter, digit, or function key too.',
@@ -79,6 +80,7 @@ window.__ModuleLoader__.load({
         reserved: 'That is a system or editor shortcut (copy, paste, undo…). Choose another one.',
         saveFailed: 'Active now, but browser storage is unavailable — a refresh restores the default.',
         defaultLabel: 'Using the default shortcut',
+        strictLabel: 'Tell left and right modifiers apart (Left/Right Ctrl, Alt, Shift, Win are different keys)',
       },
     }
 
@@ -89,38 +91,68 @@ window.__ModuleLoader__.load({
     // -------------------------------------------------------------------------
 
     const STORAGE_KEY = 'dsh-voice-shortcut:binding'
-    // altSide：左右 Alt 分开算。默认只用左 Alt，把右 Alt 留给别的程序/输入法。
-    // 'left' | 'right' | 'any'（any = 不分左右，两边都算）
-    const DEFAULT_BINDING = { code: 'KeyV', alt: true, altSide: 'left', ctrl: false, meta: false, shift: false }
-    const ALT_SIDES = new Set(['left', 'right', 'any'])
-    const ALT_SIDE_LABELS = { left: 'LAlt', right: 'RAlt', any: 'Alt' }
-
-    // 哪一侧的 Alt 现在按着。keydown 的 event.location 说的是"这个 key 本身"
-    // （按 V 时 location 永远是 0），所以左右必须自己跟踪 AltLeft/AltRight。
-    const heldAlt = { left: false, right: false }
-
-    /** 记录 Alt 左右键的按下/抬起；event 是 keydown 或 keyup 都行。 */
-    function trackAlt(event) {
-      if (event.code === 'AltLeft') {
-        heldAlt.left = event.type !== 'keyup'
-        return
-      }
-      if (event.code === 'AltRight') {
-        heldAlt.right = event.type !== 'keyup'
-      }
+    // 左右分开算：不只有 Alt，Ctrl/Shift/Meta 也都有左右两个物理键。
+    // sides 记录每个修饰键录的是哪一侧：'left' | 'right' | 'any'（any = 不分左右）。
+    // strictSides=false 时整体不区分，任何一侧都算（给"我就想 Ctrl 随便哪边"的人）。
+    const MODIFIERS = ['ctrl', 'alt', 'shift', 'meta']
+    const MODIFIER_LABELS = { ctrl: 'Ctrl', alt: 'Alt', shift: 'Shift', meta: META_LABEL }
+    const SIDE_PREFIX = { left: 'L', right: 'R', any: '' }
+    const SIDES = new Set(['left', 'right', 'any'])
+    const DEFAULT_SIDES = { ctrl: 'any', alt: 'left', shift: 'any', meta: 'any' }
+    const DEFAULT_BINDING = {
+      code: 'KeyV',
+      ctrl: false,
+      alt: true,
+      shift: false,
+      meta: false,
+      sides: { ...DEFAULT_SIDES },
+      strictSides: true,
     }
 
-    function resetAlt() {
-      heldAlt.left = false
-      heldAlt.right = false
+    // 每个修饰键左右两侧现在是否按着。keydown 的 event.location 说的是
+    // "这个 key 本身"（按 V 时永远是 0），所以左右只能自己跟踪。
+    const heldMods = {
+      ctrl: { left: false, right: false },
+      alt: { left: false, right: false },
+      shift: { left: false, right: false },
+      meta: { left: false, right: false },
     }
-    const MODIFIER_CODES = new Set([
-      'AltLeft', 'AltRight',
-      'ControlLeft', 'ControlRight',
-      'ShiftLeft', 'ShiftRight',
-      'MetaLeft', 'MetaRight',
-      'OSLeft', 'OSRight',
+    const MODIFIER_CODE_MAP = new Map([
+      ['ControlLeft', ['ctrl', 'left']],
+      ['ControlRight', ['ctrl', 'right']],
+      ['AltLeft', ['alt', 'left']],
+      ['AltRight', ['alt', 'right']],
+      ['ShiftLeft', ['shift', 'left']],
+      ['ShiftRight', ['shift', 'right']],
+      ['MetaLeft', ['meta', 'left']],
+      ['MetaRight', ['meta', 'right']],
+      ['OSLeft', ['meta', 'left']],
+      ['OSRight', ['meta', 'right']],
     ])
+
+    /** 记录某个修饰键的按下/抬起；event 是 keydown 或 keyup 都行。 */
+    function trackModifier(event) {
+      const pair = MODIFIER_CODE_MAP.get(event.code)
+      if (pair === undefined) return
+      const state = heldMods[pair[0]]
+      state[pair[1]] = event.type !== 'keyup'
+    }
+
+    function resetMods() {
+      for (const mod of MODIFIERS) {
+        heldMods[mod].left = false
+        heldMods[mod].right = false
+      }
+    }
+
+    /** 一侧现在按着 → 'left'/'right'；两侧都按着或都没按 → 'any'（判断不了就不强求）。 */
+    function sideFrom(state) {
+      if (state === undefined || state === null) return 'any'
+      if (state.left === true && state.right !== true) return 'left'
+      if (state.right === true && state.left !== true) return 'right'
+      return 'any'
+    }
+    const MODIFIER_CODES = new Set(MODIFIER_CODE_MAP.keys())
     // 浏览器/输入法偶尔给出这些 code：存下来就是永远匹配不上的死绑定
     const UNUSABLE_CODES = new Set(['Unidentified', 'Dead', 'Process', 'Compose'])
     // 编辑器/系统常用快捷键：录成语音键会劫持复制粘贴
@@ -145,18 +177,22 @@ window.__ModuleLoader__.load({
       const meta = candidate.meta === true
       const shift = candidate.shift === true
       if (alt !== true && ctrl !== true && meta !== true) return undefined
-      // 老版本存下的绑定没有 altSide：一律当左 Alt（右 Alt 留给别人）
-      const altSide = alt !== true
-        ? 'any'
-        : (ALT_SIDES.has(candidate.altSide) === true ? candidate.altSide : 'left')
-      return { code, alt, altSide, ctrl, meta, shift }
-    }
-
-    /** 从当前按着的 Alt 推断这一侧；两侧都按着或都没按就按左 Alt。 */
-    function altSideFrom(held) {
-      if (held.left === true && held.right !== true) return 'left'
-      if (held.right === true && held.left !== true) return 'right'
-      return 'left'
+      // sides 的默认值只影响"从旧版本存下来的绑定"和外部 API 调用：
+      //   alt 缺省 = 左 Alt（1.1.0 的行为，右 Alt 留给别人）
+      //   其它缺省 = any（1.0.0 的绑定没有这一层，不能因为升级就失效）
+      const raw = candidate.sides !== null && typeof candidate.sides === 'object' ? candidate.sides : {}
+      const sides = {}
+      for (const mod of MODIFIERS) {
+        const enabled = candidate[mod] === true
+        if (enabled !== true) {
+          sides[mod] = 'any'
+          continue
+        }
+        let side = raw[mod]
+        if (side === undefined && mod === 'alt') side = candidate.altSide
+        sides[mod] = SIDES.has(side) === true ? side : (mod === 'alt' ? 'left' : 'any')
+      }
+      return { code, ctrl, alt, shift, meta, sides, strictSides: candidate.strictSides !== false }
     }
 
     /** 这是编辑器/系统的常用快捷键吗（Ctrl/Cmd 系，且没按 Alt）。 */
@@ -175,7 +211,7 @@ window.__ModuleLoader__.load({
      *   { kind: 'error', key }    文案 key：modifierOnly | altGraph | reserved | needKey | needModifier
      *   { kind: 'binding', binding }
      */
-    function classifyCapture(event, held = heldAlt) {
+    function classifyCapture(event, held = heldMods) {
       if (event.isComposing === true) return { kind: 'ignore' }
       if (event.code === 'Escape' || event.key === 'Escape') return { kind: 'escape' }
       if (event.code === 'Tab') return { kind: 'release' }
@@ -186,11 +222,18 @@ window.__ModuleLoader__.load({
       if (MODIFIER_CODES.has(event.code)) return { kind: 'error', key: 'modifierOnly' }
       const candidate = {
         code: event.code,
-        alt: event.altKey === true,
-        altSide: event.altKey === true ? altSideFrom(held) : 'any',
         ctrl: event.ctrlKey === true,
-        meta: event.metaKey === true,
+        alt: event.altKey === true,
         shift: event.shiftKey === true,
+        meta: event.metaKey === true,
+        sides: {
+          ctrl: event.ctrlKey === true ? sideFrom(held?.ctrl) : 'any',
+          alt: event.altKey === true ? sideFrom(held?.alt) : 'any',
+          shift: event.shiftKey === true ? sideFrom(held?.shift) : 'any',
+          meta: event.metaKey === true ? sideFrom(held?.meta) : 'any',
+        },
+        // 录新键时沿用当前的"是否区分左右"偏好
+        strictSides: binding.strictSides !== false,
       }
       if (isReservedCombo(candidate) === true) return { kind: 'error', key: 'reserved' }
       const next = normalizeBinding(candidate)
@@ -235,13 +278,19 @@ window.__ModuleLoader__.load({
       return NAMED[code] ?? code
     }
 
-    function bindingLabel(binding) {
+    /** 当前绑定的人类可读标签：区分左右时带 L/R 前缀，如 `LCtrl+LAlt+V`。 */
+    function bindingLabel(value) {
       const parts = []
-      if (binding.ctrl === true) parts.push('Ctrl')
-      if (binding.alt === true) parts.push(ALT_SIDE_LABELS[binding.altSide ?? 'left'] ?? 'Alt')
-      if (binding.shift === true) parts.push('Shift')
-      if (binding.meta === true) parts.push(META_LABEL)
-      parts.push(keyLabel(binding.code))
+      const strict = value.strictSides !== false
+      const prefix = (mod) => {
+        const side = value.sides?.[mod] ?? 'any'
+        return strict === true && SIDES.has(side) === true ? SIDE_PREFIX[side] : ''
+      }
+      if (value.ctrl === true) parts.push(`${prefix('ctrl')}Ctrl`)
+      if (value.alt === true) parts.push(`${prefix('alt')}Alt`)
+      if (value.shift === true) parts.push(`${prefix('shift')}Shift`)
+      if (value.meta === true) parts.push(`${prefix('meta')}${META_LABEL}`)
+      parts.push(keyLabel(value.code))
       return parts.join('+')
     }
 
@@ -289,28 +338,31 @@ window.__ModuleLoader__.load({
 
     function isDefaultBinding(value) {
       return value.code === DEFAULT_BINDING.code
-        && value.alt === DEFAULT_BINDING.alt
-        && (value.altSide ?? 'left') === DEFAULT_BINDING.altSide
         && value.ctrl === DEFAULT_BINDING.ctrl
-        && value.meta === DEFAULT_BINDING.meta
+        && value.alt === DEFAULT_BINDING.alt
         && value.shift === DEFAULT_BINDING.shift
+        && value.meta === DEFAULT_BINDING.meta
+        && value.strictSides === DEFAULT_BINDING.strictSides
+        && MODIFIERS.every((mod) => (value.sides?.[mod] ?? 'any') === DEFAULT_BINDING.sides[mod])
     }
 
     /**
      * 事件是否正好是这个绑定（修饰键要完全一致，多按少按都不算）。
-     * 绑了左 Alt 就必须是左 Alt：右 Alt 单独按着不算，两边都按着也不算，
-     * 这样用户把右 Alt 留给别的程序时不会被误触发。
+     * 区分左右时，绑了左 Ctrl 就必须是左 Ctrl：右键单独按着不算、两边都按着也不算，
+     * 这样用户把另一侧留给别的程序时不会被误触发。
      */
-    function matchesBinding(event, value, held = heldAlt) {
+    function matchesBinding(event, value, held = heldMods) {
       if (event.code !== value.code) return false
       if ((event.altKey === true) !== value.alt) return false
       if ((event.ctrlKey === true) !== value.ctrl) return false
       if ((event.metaKey === true) !== value.meta) return false
       if ((event.shiftKey === true) !== value.shift) return false
-      if (value.alt === true) {
-        const side = value.altSide ?? 'left'
-        if (side === 'left' && (held.left !== true || held.right === true)) return false
-        if (side === 'right' && (held.right !== true || held.left === true)) return false
+      if (value.strictSides === false) return true
+      for (const mod of MODIFIERS) {
+        if (value[mod] !== true) continue
+        const side = value.sides?.[mod] ?? 'any'
+        if (side === 'left' && (held?.[mod]?.left !== true || held?.[mod]?.right === true)) return false
+        if (side === 'right' && (held?.[mod]?.right !== true || held?.[mod]?.left === true)) return false
       }
       return true
     }
@@ -538,6 +590,12 @@ window.__ModuleLoader__.load({
       lineHeight: '18px',
       margin: 0,
     }
+    const STRICT_ROW_STYLE = {
+      alignItems: 'center',
+      display: 'flex',
+      gap: 6,
+      margin: 0,
+    }
     // 内联样式写不了 :hover / :focus-visible，这里补一条最小规则（类名带插件前缀）
     const CARD_CSS = `
 .dsh-voice-shortcut-btn:hover { background: var(--dsw-alias-interactive-bg-hover) }
@@ -546,6 +604,13 @@ window.__ModuleLoader__.load({
   outline-offset: 2px;
 }`
 
+    /** 给控制对象/测试用的深拷贝：不要把手里的状态对象递出去被外部改掉。 */
+    function snapshotMods() {
+      const copy = {}
+      for (const mod of MODIFIERS) copy[mod] = { ...heldMods[mod] }
+      return copy
+    }
+
     function apply(ctx) {
       globalThis.__VOICE_SHORTCUT__ = {
         loaded: true,
@@ -553,8 +618,8 @@ window.__ModuleLoader__.load({
         binding: () => ({ ...binding }),
         label: () => bindingLabel(binding),
         setBinding: (candidate) => writeBinding(candidate),
-        classifyCapture: (event, held) => classifyCapture(event, held ?? { ...heldAlt }),
-        altState: () => ({ ...heldAlt }),
+        classifyCapture: (event, held) => classifyCapture(event, held ?? snapshotMods()),
+        modState: () => snapshotMods(),
         resetBinding,
       }
 
@@ -665,6 +730,14 @@ window.__ModuleLoader__.load({
           focusChangeButton()
         }
 
+        // "区分左右"开关：关掉后这份绑定不再看左右，任一侧都算。
+        const onToggleStrict = () => {
+          const result = writeBinding({ ...binding, strictSides: current.strictSides === false })
+          if (result === 'invalid') return
+          setCurrent({ ...binding })
+          setError(result === 'unpersisted' ? t('saveFailed') : '')
+        }
+
         const statusId = 'dsh-voice-shortcut-status'
         const status = error.length > 0
           ? React.createElement('p', { id: statusId, role: 'alert', style: ERROR_STYLE }, error)
@@ -715,6 +788,17 @@ window.__ModuleLoader__.load({
                 t('reset'),
               ),
           ),
+          React.createElement(
+            'label',
+            { style: STRICT_ROW_STYLE },
+            React.createElement('input', {
+              type: 'checkbox',
+              checked: current.strictSides !== false,
+              onChange: onToggleStrict,
+              'aria-describedby': statusId,
+            }),
+            React.createElement('span', { style: HINT_STYLE }, t('strictLabel')),
+          ),
           status,
           React.createElement('style', null, CARD_CSS),
         )
@@ -746,9 +830,9 @@ window.__ModuleLoader__.load({
       }
 
       const onKeydown = (event) => {
-        // 先记录左右 Alt（这一行必须在任何 return 之前）：
+        // 先记录 Ctrl/Alt/Shift/Meta 各自的左右侧（这一行必须在任何 return 之前）：
         // 主快捷键、设置卡片录键都靠它判断按的是哪一边。
-        trackAlt(event)
+        trackModifier(event)
         // 设置面板正在录键：这一下按键归它，插件不许抢
         if (captureOwner !== null) return
         if (event.isComposing === true || event.repeat === true) return
@@ -783,9 +867,9 @@ window.__ModuleLoader__.load({
         press(target)
       }
 
-      const onKeyup = (event) => trackAlt(event)
-      // 窗口失焦时收不到 keyup：不清掉的话会把 Alt 一直当成"按着"
-      const onWindowBlur = () => resetAlt()
+      const onKeyup = (event) => trackModifier(event)
+      // 窗口失焦时收不到 keyup：不清掉的话会把修饰键一直当成"按着"
+      const onWindowBlur = () => resetMods()
 
       window.addEventListener('keydown', onKeydown, true)
       window.addEventListener('keyup', onKeyup, true)
@@ -794,7 +878,7 @@ window.__ModuleLoader__.load({
         window.removeEventListener('keydown', onKeydown, true)
         window.removeEventListener('keyup', onKeyup, true)
         window.removeEventListener('blur', onWindowBlur)
-        resetAlt()
+        resetMods()
       }
     }
 
