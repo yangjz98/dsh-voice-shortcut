@@ -1,6 +1,6 @@
 {
   "name": "dsh-voice-shortcut",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "type": "module",
   "description": "DSH 语音输入快捷键：默认左 Alt+V 一键开始/停止录音，按键可自定义并区分左右修饰键",
   "license": "MIT",
