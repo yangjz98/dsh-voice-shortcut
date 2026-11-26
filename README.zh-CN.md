@@ -1,6 +1,6 @@
 # dsh-voice-shortcut
 
-[English](https://github.com/yangjz98/dsh-voice-shortcut/blob/main/README.md) | [简体中文](https://github.com/yangjz98/dsh-voice-shortcut/blob/main/README.zh-CN.md)
+[English](README.md) | [简体中文](README.zh-CN.md)
 
 给 DSH（DeepSeek Harness）桌面端**自带的语音输入按钮**加键盘快捷键。
 
