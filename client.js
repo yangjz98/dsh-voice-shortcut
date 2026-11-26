@@ -52,7 +52,7 @@ window.__ModuleLoader__.load({
     const TEXT = {
       zh: {
         title: '语音输入快捷键',
-        description: '按一次开始录音，再按一次停止并识别。',
+        description: '按一次开始录音，再按一次停止并识别。默认只认左 Alt+V，右 Alt 留给其它程序。',
         change: '修改快捷键',
         cancelRecording: '取消录制',
         reset: '恢复默认',
@@ -67,7 +67,7 @@ window.__ModuleLoader__.load({
       },
       en: {
         title: 'Voice input shortcut',
-        description: 'Press once to record, press again to stop and transcribe.',
+        description: 'Press once to record, press again to stop and transcribe. Left Alt+V by default; the right Alt stays free for other apps.',
         change: 'Change shortcut',
         cancelRecording: 'Cancel recording',
         reset: 'Reset to default',
@@ -89,7 +89,31 @@ window.__ModuleLoader__.load({
     // -------------------------------------------------------------------------
 
     const STORAGE_KEY = 'dsh-voice-shortcut:binding'
-    const DEFAULT_BINDING = { code: 'KeyV', alt: true, ctrl: false, meta: false, shift: false }
+    // altSide：左右 Alt 分开算。默认只用左 Alt，把右 Alt 留给别的程序/输入法。
+    // 'left' | 'right' | 'any'（any = 不分左右，两边都算）
+    const DEFAULT_BINDING = { code: 'KeyV', alt: true, altSide: 'left', ctrl: false, meta: false, shift: false }
+    const ALT_SIDES = new Set(['left', 'right', 'any'])
+    const ALT_SIDE_LABELS = { left: 'LAlt', right: 'RAlt', any: 'Alt' }
+
+    // 哪一侧的 Alt 现在按着。keydown 的 event.location 说的是"这个 key 本身"
+    // （按 V 时 location 永远是 0），所以左右必须自己跟踪 AltLeft/AltRight。
+    const heldAlt = { left: false, right: false }
+
+    /** 记录 Alt 左右键的按下/抬起；event 是 keydown 或 keyup 都行。 */
+    function trackAlt(event) {
+      if (event.code === 'AltLeft') {
+        heldAlt.left = event.type !== 'keyup'
+        return
+      }
+      if (event.code === 'AltRight') {
+        heldAlt.right = event.type !== 'keyup'
+      }
+    }
+
+    function resetAlt() {
+      heldAlt.left = false
+      heldAlt.right = false
+    }
     const MODIFIER_CODES = new Set([
       'AltLeft', 'AltRight',
       'ControlLeft', 'ControlRight',
@@ -121,7 +145,18 @@ window.__ModuleLoader__.load({
       const meta = candidate.meta === true
       const shift = candidate.shift === true
       if (alt !== true && ctrl !== true && meta !== true) return undefined
-      return { code, alt, ctrl, meta, shift }
+      // 老版本存下的绑定没有 altSide：一律当左 Alt（右 Alt 留给别人）
+      const altSide = alt !== true
+        ? 'any'
+        : (ALT_SIDES.has(candidate.altSide) === true ? candidate.altSide : 'left')
+      return { code, alt, altSide, ctrl, meta, shift }
+    }
+
+    /** 从当前按着的 Alt 推断这一侧；两侧都按着或都没按就按左 Alt。 */
+    function altSideFrom(held) {
+      if (held.left === true && held.right !== true) return 'left'
+      if (held.right === true && held.left !== true) return 'right'
+      return 'left'
     }
 
     /** 这是编辑器/系统的常用快捷键吗（Ctrl/Cmd 系，且没按 Alt）。 */
@@ -140,7 +175,7 @@ window.__ModuleLoader__.load({
      *   { kind: 'error', key }    文案 key：modifierOnly | altGraph | reserved | needKey | needModifier
      *   { kind: 'binding', binding }
      */
-    function classifyCapture(event) {
+    function classifyCapture(event, held = heldAlt) {
       if (event.isComposing === true) return { kind: 'ignore' }
       if (event.code === 'Escape' || event.key === 'Escape') return { kind: 'escape' }
       if (event.code === 'Tab') return { kind: 'release' }
@@ -152,6 +187,7 @@ window.__ModuleLoader__.load({
       const candidate = {
         code: event.code,
         alt: event.altKey === true,
+        altSide: event.altKey === true ? altSideFrom(held) : 'any',
         ctrl: event.ctrlKey === true,
         meta: event.metaKey === true,
         shift: event.shiftKey === true,
@@ -202,7 +238,7 @@ window.__ModuleLoader__.load({
     function bindingLabel(binding) {
       const parts = []
       if (binding.ctrl === true) parts.push('Ctrl')
-      if (binding.alt === true) parts.push('Alt')
+      if (binding.alt === true) parts.push(ALT_SIDE_LABELS[binding.altSide ?? 'left'] ?? 'Alt')
       if (binding.shift === true) parts.push('Shift')
       if (binding.meta === true) parts.push(META_LABEL)
       parts.push(keyLabel(binding.code))
@@ -254,18 +290,28 @@ window.__ModuleLoader__.load({
     function isDefaultBinding(value) {
       return value.code === DEFAULT_BINDING.code
         && value.alt === DEFAULT_BINDING.alt
+        && (value.altSide ?? 'left') === DEFAULT_BINDING.altSide
         && value.ctrl === DEFAULT_BINDING.ctrl
         && value.meta === DEFAULT_BINDING.meta
         && value.shift === DEFAULT_BINDING.shift
     }
 
-    /** 事件是否正好是这个绑定（修饰键要完全一致，多按少按都不算）。 */
-    function matchesBinding(event, value) {
+    /**
+     * 事件是否正好是这个绑定（修饰键要完全一致，多按少按都不算）。
+     * 绑了左 Alt 就必须是左 Alt：右 Alt 单独按着不算，两边都按着也不算，
+     * 这样用户把右 Alt 留给别的程序时不会被误触发。
+     */
+    function matchesBinding(event, value, held = heldAlt) {
       if (event.code !== value.code) return false
       if ((event.altKey === true) !== value.alt) return false
       if ((event.ctrlKey === true) !== value.ctrl) return false
       if ((event.metaKey === true) !== value.meta) return false
       if ((event.shiftKey === true) !== value.shift) return false
+      if (value.alt === true) {
+        const side = value.altSide ?? 'left'
+        if (side === 'left' && (held.left !== true || held.right === true)) return false
+        if (side === 'right' && (held.right !== true || held.left === true)) return false
+      }
       return true
     }
 
@@ -507,7 +553,8 @@ window.__ModuleLoader__.load({
         binding: () => ({ ...binding }),
         label: () => bindingLabel(binding),
         setBinding: (candidate) => writeBinding(candidate),
-        classifyCapture: (event) => classifyCapture(event),
+        classifyCapture: (event, held) => classifyCapture(event, held ?? { ...heldAlt }),
+        altState: () => ({ ...heldAlt }),
         resetBinding,
       }
 
@@ -699,6 +746,9 @@ window.__ModuleLoader__.load({
       }
 
       const onKeydown = (event) => {
+        // 先记录左右 Alt（这一行必须在任何 return 之前）：
+        // 主快捷键、设置卡片录键都靠它判断按的是哪一边。
+        trackAlt(event)
         // 设置面板正在录键：这一下按键归它，插件不许抢
         if (captureOwner !== null) return
         if (event.isComposing === true || event.repeat === true) return
@@ -733,9 +783,18 @@ window.__ModuleLoader__.load({
         press(target)
       }
 
+      const onKeyup = (event) => trackAlt(event)
+      // 窗口失焦时收不到 keyup：不清掉的话会把 Alt 一直当成"按着"
+      const onWindowBlur = () => resetAlt()
+
       window.addEventListener('keydown', onKeydown, true)
+      window.addEventListener('keyup', onKeyup, true)
+      window.addEventListener('blur', onWindowBlur)
       return () => {
         window.removeEventListener('keydown', onKeydown, true)
+        window.removeEventListener('keyup', onKeyup, true)
+        window.removeEventListener('blur', onWindowBlur)
+        resetAlt()
       }
     }
 

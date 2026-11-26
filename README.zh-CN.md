@@ -6,27 +6,30 @@
 
 按 `Alt+V` 开始录音，再按一次停止并识别；识别结果直接插入光标处。本插件不自己录音、不自己识别，界面上只有插件详情页里的一张快捷键卡片（状态栏不加任何标记）。
 
+快捷键**区分左右**：默认只认**左** `Alt`，右 `Alt`（常被当作 `AltGr`、输入法切换键或被别的程序占用）不会触发录音。左右由监听 `AltLeft` / `AltRight` 单独跟踪 —— `KeyboardEvent.location` 描述的是"被按下的那个键本身"，按 `V` 时它永远是 0，靠它区分不了左右。
+
 > 本插件只是"按键盘 → 点内置那个麦克风按钮"。麦克风、录音、识别全部由 DSH 内置的 voice-input 插件完成，所以行为和你用鼠标点完全一致。
 
 ## 快捷键
 
 | 按键 | 空闲 | 录音中 | 识别中 | 未识别到语音 / 识别失败 |
 | --- | --- | --- | --- | --- |
-| `Alt+V`（可改） | 点麦克风，开始录音 | 点「停止并识别」，文字插入光标处 | 不点（防止误取消） | 点行里的「重新录音」，直接开始下一轮 |
+| `LAlt+V`（可改） | 点麦克风，开始录音 | 点「停止并识别」，文字插入光标处 | 不点（防止误取消） | 点行里的「重新录音」，直接开始下一轮 |
 | `Esc` | 不拦截，交回应用 | 点 × 取消录音 | 点 × 取消识别 | 点 × 关掉这一行 |
 
 `Esc` 只在语音行真的开着时才会被拦下，所以 `Esc Esc` 停止生成的原有能力不受影响。
 
-按键监听挂在 `window` 的**捕获阶段**，输入框有焦点时同样生效。触发条件是「`code` 与绑定一致」「`alt` / `ctrl` / `meta` / `shift` 四个修饰键与绑定完全一致」「不在输入法组合中」「不是长按重复」。
+按键监听挂在 `window` 的**捕获阶段**，输入框有焦点时同样生效。触发条件是「`code` 与绑定一致」「`alt` / `ctrl` / `meta` / `shift` 四个修饰键与绑定完全一致」「绑了左 `Alt` 时确实是左 `Alt` 按着（右 `Alt` 单独按着不算，两侧同时按着也不算）」「不在输入法组合中」「不是长按重复」。
 
 ## 自定义快捷键
 
 插件管理页 → `dsh-voice-shortcut` 详情 → 配置区里的「语音输入快捷键」卡片：点「修改快捷键」，直接按新组合键即可，改完立刻生效，不用重启。
 
 - 至少包含 `Ctrl`、`Alt` 或 `Win`（macOS 是 `⌘`）之一，否则在输入框里打字就会误触发。
+- 左 `Alt` 和右 `Alt` 算两个不同的键：用左 `Alt` 录下的绑定不认右 `Alt`，反之亦然（卡片上显示成 `LAlt+V` / `RAlt+V`）。录的时候按你想要的那一侧。
 - 拒绝 `AltGr` 组合（Windows 上是 `Ctrl+Alt`，会和打特殊字符冲突）和编辑器常用键（`Ctrl+V`/`Ctrl+C`/`Ctrl+Z` 等，否则粘贴会变成录音）。
 - 绑定存在浏览器 `localStorage` 的 `dsh-voice-shortcut:binding`，只影响本机；存不下时本次会话仍生效，卡片会提示刷新后会恢复默认。
-- 卡片上的「恢复默认」清掉存储，回到 `Alt+V`。
+- 卡片上的「恢复默认」清掉存储，回到 `LAlt+V`（只用左 `Alt`）。
 
 ## 为什么按 `aria-label` 找按钮
 
@@ -95,7 +98,7 @@ npm install /绝对路径/dsh-voice-shortcut-1.0.0.tgz
 
 `Ctrl+Shift+I` 打开控制台：
 
-- `window.__VOICE_SHORTCUT__` 存在（`{ loaded: true, phase: 'apply', binding, label, setBinding, classifyCapture, resetBinding }`）→ 插件已注册；`label()` 是当前生效的组合键。
+- `window.__VOICE_SHORTCUT__` 存在（`{ loaded: true, phase: 'apply', binding, label, setBinding, classifyCapture, altState, resetBinding }`）→ 插件已注册；`label()` 是当前生效的组合键，`altState()` 返回此刻按着的 Alt 侧（`{ left, right }`）。
 - 调试日志默认关闭；要看按键日志，先在控制台执行 `globalThis.__VOICE_SHORTCUT_DEBUG__ = true` 再刷新页面。开启后每次按键会打印一行，形如
   `[voice-shortcut] stop → phase=recording action=stop target=停止并识别 rowButtons=[取消 | 停止并识别]`，
   直接告诉你此刻的阶段、点的是哪个按钮、行里有哪些按钮。
@@ -110,7 +113,7 @@ node tests/client-harness.mjs client.js      # 或 npm test
 
 `tests/client-harness.mjs` 用 `node:vm` 搭了假 DOM / 假 `__ModuleLoader__` / 假 React，覆盖：
 
-loader id 与 inject、不注册状态栏小标、设置卡片注册与静态渲染、捕获阶段监听、空闲点麦克风、**录音中只点停止不点取消**、识别中不点、`feedback` 点重新录音、`feedback` 无重录时也不点取消、label 不认识时（德语界面）三种阶段的结构兜底、`Esc` 在 `feedback` / 录音中分别点 ×、行没开时 `Esc` 放行、模型未就绪仍能点、`Alt+Shift+V` / `Ctrl+Alt+V` / 组合输入 / 长按重复 / 其它键不触发、DOM 重挂后重新找到按钮、没有按钮不抛错也不吃键、`disabled` 不点、**没有停止按钮时不退化成点取消**、自定义绑定的校验与持久化、`localStorage` 存不下时仍生效、录键判定（Esc / Tab / AltGr / `Ctrl+V` / 单修饰键 / 纯字母 / 输入法组合）、卸载后移除监听。
+loader id 与 inject、不注册状态栏小标、设置卡片注册与静态渲染、捕获阶段监听、空闲点麦克风、**录音中只点停止不点取消**、识别中不点、`feedback` 点重新录音、`feedback` 无重录时也不点取消、label 不认识时（德语界面）三种阶段的结构兜底、`Esc` 在 `feedback` / 录音中分别点 ×、行没开时 `Esc` 放行、模型未就绪仍能点、`Alt+Shift+V` / `Ctrl+Alt+V` / 组合输入 / 长按重复 / 其它键不触发、**左右 Alt 分开匹配（只按右 Alt、或两侧同时按着都不触发左 Alt 绑定）**、DOM 重挂后重新找到按钮、没有按钮不抛错也不吃键、`disabled` 不点、**没有停止按钮时不退化成点取消**、自定义绑定的校验与持久化、`localStorage` 存不下时仍生效、录键判定（Esc / Tab / AltGr / `Ctrl+V` / 单修饰键 / 纯字母 / 输入法组合，以及录下按的是哪一侧 Alt）、卸载后移除监听。
 
 ## 已知限制
 

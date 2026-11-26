@@ -1,8 +1,8 @@
 {
   "name": "dsh-voice-shortcut",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
-  "description": "DSH 语音输入快捷键：Alt+V 一键开始/停止录音，Esc 关闭语音行",
+  "description": "DSH 语音输入快捷键：左 Alt+V 一键开始/停止录音，Esc 关闭语音行，按键可自定义",
   "license": "MIT",
   "keywords": [
     "dsh",

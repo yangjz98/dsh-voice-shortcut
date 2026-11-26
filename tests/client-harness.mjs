@@ -239,18 +239,54 @@ check('no phantom settings.plugin.item registration', byName('settings.plugin.it
 const list = byName('plugins.bundle.config').component({})
 const rendered = typeof list.type === 'function' ? list.type(list.props) : list
 const keyChip = rendered.children?.[0]?.children?.[1]?.children?.[0]
-check('settings card renders a shortcut value', keyChip === 'Alt+V', JSON.stringify(keyChip))
+check('settings card renders a shortcut value', keyChip === 'LAlt+V', JSON.stringify(keyChip))
 check('settings card offers a change button', typeof rendered.children?.[2]?.children?.[0]?.props?.onClick === 'function')
 check('settings card hidden in summary view', settingsCard.component({ view: 'summary' }) === null)
 
 const keydowns = listeners.window.filter((item) => item.type === 'keydown')
 check('capture-phase keydown listener', keydowns.length === 1 && keydowns[0].capture === true, `count=${keydowns.length}`)
 
+/** 直接给插件发一次修饰键事件（插件靠它跟踪左右 Alt）。 */
+function fireAlt(code, type) {
+  const event = {
+    code,
+    type,
+    key: 'Alt',
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    repeat: false,
+    isComposing: false,
+    prevented: false,
+    stopped: false,
+    preventDefault() {
+      this.prevented = true
+    },
+    stopPropagation() {
+      this.stopped = true
+    },
+  }
+  for (const listener of listeners.window) {
+    if (listener.type === type) listener.handler(event)
+  }
+  return event
+}
+
+/** 抬起两侧 Alt：每次按键前先清状态，测试之间不会互相污染。 */
+function releaseAlt() {
+  fireAlt('AltLeft', 'keyup')
+  fireAlt('AltRight', 'keyup')
+}
+
 function press(code, init = {}) {
+  if (init.reset !== false) releaseAlt()
+  const altHeld = init.altKey ?? true
+  if (altHeld === true) fireAlt((init.altSide ?? 'left') === 'right' ? 'AltRight' : 'AltLeft', 'keydown')
   const event = {
     code,
     key: init.key ?? code,
-    altKey: init.altKey ?? true,
+    altKey: altHeld,
     ctrlKey: init.ctrlKey ?? false,
     metaKey: init.metaKey ?? false,
     shiftKey: init.shiftKey ?? false,
@@ -400,18 +436,19 @@ check('unknown language: Esc does not record again', deRetry3.events.length === 
 // 10) 自定义快捷键：设置页存下的组合键立即生效
 const control = sandbox.__VOICE_SHORTCUT__
 check('exposes a control object', control !== undefined && typeof control.setBinding === 'function')
-check('default binding is Alt+V', control.label() === 'Alt+V', control.label())
+check('default binding is left Alt+V', control.label() === 'LAlt+V', control.label())
 check('binding without Ctrl/Alt/Meta rejected', control.setBinding({ code: 'KeyB', shift: true }) === 'invalid')
-check('binding unchanged after a rejected value', control.label() === 'Alt+V', control.label())
+check('binding unchanged after a rejected value', control.label() === 'LAlt+V', control.label())
 check('editor shortcut (Ctrl+V) rejected', control.setBinding({ code: 'KeyV', ctrl: true }) === 'invalid', control.label())
 check('unusable key (Unidentified) rejected', control.setBinding({ code: 'Unidentified', alt: true }) === 'invalid', control.label())
 check('a bare modifier is not a binding', control.setBinding({ code: 'ShiftLeft', ctrl: true }) === 'invalid', control.label())
+check('alt without a side defaults to the left Alt', control.setBinding({ code: 'KeyV', alt: true }) === 'ok' && control.label() === 'LAlt+V', control.label())
 
 check('custom binding accepted', control.setBinding({ code: 'KeyB', ctrl: true, shift: true }) === 'ok')
 check('custom binding label', control.label() === 'Ctrl+Shift+B', control.label())
 check(
   'custom binding persisted to localStorage',
-  storage.get('dsh-voice-shortcut:binding') === JSON.stringify({ code: 'KeyB', alt: false, ctrl: true, meta: false, shift: true }),
+  storage.get('dsh-voice-shortcut:binding') === JSON.stringify({ code: 'KeyB', alt: false, altSide: 'any', ctrl: true, meta: false, shift: true }),
   storage.get('dsh-voice-shortcut:binding'),
 )
 
@@ -422,10 +459,31 @@ const oldKey = press('KeyV')
 check('the old default no longer fires', oldKey.prevented === false && rebound.events.length === 5)
 
 control.resetBinding()
-check('reset restores Alt+V', control.label() === 'Alt+V' && storage.has('dsh-voice-shortcut:binding') === false, JSON.stringify([...storage.keys()]))
+check('reset restores left Alt+V', control.label() === 'LAlt+V' && storage.has('dsh-voice-shortcut:binding') === false, JSON.stringify([...storage.keys()]))
 const afterReset = mountCollapsed()
 press('KeyV')
 check('Alt+V works again after reset', afterReset.events.join(',') === SEQUENCE)
+
+// 10a2) 左右 Alt 分开算：右 Alt 留给别的程序
+const leftOnly = mountCollapsed()
+const rightPress = press('KeyV', { altSide: 'right' })
+check('right Alt+V does not fire the left-Alt binding', rightPress.prevented === false && leftOnly.events.length === 0)
+const leftPress = press('KeyV', { altSide: 'left' })
+check('left Alt+V still fires', leftPress.prevented === true && leftOnly.events.length === 5)
+releaseAlt()
+fireAlt('AltLeft', 'keydown')
+fireAlt('AltRight', 'keydown')
+const both = press('KeyV', { reset: false })
+check('both Alt keys held: no match', both.prevented === false)
+releaseAlt()
+
+check('right-Alt binding accepted', control.setBinding({ code: 'KeyV', alt: true, altSide: 'right' }) === 'ok' && control.label() === 'RAlt+V', control.label())
+const rightBinding = mountCollapsed()
+const useRight = press('KeyV', { altSide: 'right' })
+check('right-Alt binding fires on the right Alt', useRight.prevented === true && rightBinding.events.length === 5)
+const useLeft = press('KeyV', { altSide: 'left' })
+check('right-Alt binding ignores the left Alt', useLeft.prevented === false)
+control.resetBinding()
 
 // 10b) 录制判定（设置卡片的 keydown 处理就是这个纯函数）
 function keystroke(code, init = {}) {
@@ -441,9 +499,13 @@ function keystroke(code, init = {}) {
     getModifierState: (name) => name === 'AltGraph' && init.altGraph === true,
   }
 }
-const decide = (event) => control.classifyCapture(event)
+const LEFT_HELD = { left: true, right: false }
+const RIGHT_HELD = { left: false, right: true }
+const decide = (event, held) => control.classifyCapture(event, held ?? LEFT_HELD)
 
-check('capture: plain combo becomes a binding', JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))?.binding) === JSON.stringify({ code: 'KeyJ', alt: true, ctrl: true, meta: false, shift: false }), JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))))
+check('capture: plain combo becomes a binding', JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))?.binding) === JSON.stringify({ code: 'KeyJ', alt: true, altSide: 'left', ctrl: true, meta: false, shift: false }), JSON.stringify(decide(keystroke('KeyJ', { ctrlKey: true, altKey: true }))))
+check('capture: right Alt is recorded as the right side', decide(keystroke('KeyJ', { altKey: true }), RIGHT_HELD)?.binding?.altSide === 'right', JSON.stringify(decide(keystroke('KeyJ', { altKey: true }), RIGHT_HELD)))
+check('capture: no side tracked falls back to the left Alt', decide(keystroke('KeyJ', { altKey: true }), { left: false, right: false })?.binding?.altSide === 'left')
 check('capture: Escape cancels', decide(keystroke('Escape'))?.kind === 'escape', JSON.stringify(decide(keystroke('Escape'))))
 check('capture: Tab releases instead of trapping focus', decide(keystroke('Tab'))?.kind === 'release', JSON.stringify(decide(keystroke('Tab'))))
 check('capture: AltGr refused', decide(keystroke('KeyE', { altKey: true, ctrlKey: true, altGraph: true }))?.key === 'altGraph', JSON.stringify(decide(keystroke('KeyE', { altKey: true, ctrlKey: true, altGraph: true }))))
@@ -461,7 +523,7 @@ sandbox.localStorage = {
   },
   removeItem: () => {},
 }
-check('unpersisted binding still activates', control.setBinding({ code: 'KeyM', alt: true }) === 'unpersisted' && control.label() === 'Alt+M', control.label())
+check('unpersisted binding still activates', control.setBinding({ code: 'KeyM', alt: true }) === 'unpersisted' && control.label() === 'LAlt+M', control.label())
 sandbox.localStorage = realStorage
 control.resetBinding()
 
